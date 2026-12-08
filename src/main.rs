@@ -11,6 +11,7 @@ use std::fs::File;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,28 @@ const MIN_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 /// Time a test gets to exit after SIGTERM, before SIGKILL.
 const GRACE: Duration = Duration::from_secs(5);
+/// How often to look for Ctrl-C while waiting for tests.
+const POLL: Duration = Duration::from_millis(100);
+/// Exit codes: tests failed, and stopped by a signal (128 + SIGINT, as shells do).
+const EXIT_FAILED: u8 = 100;
+const EXIT_INTERRUPTED: u8 = 130;
+
+/// Number of SIGINT, SIGTERM and SIGHUP received so far.
+static INTERRUPTS: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn count_interrupt(_signal: libc::c_int) {
+    INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// From here on, the first Ctrl-C stops the tests and the run still ends
+/// with a summary. Tests are in their own process groups, so the terminal
+/// does not deliver Ctrl-C to them.
+fn catch_interrupts() {
+    let handler = count_interrupt as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        unsafe { libc::signal(signal, handler) };
+    }
+}
 
 /// Build and run tests, scheduled by their measured CPU and memory use
 #[derive(Parser)]
@@ -159,8 +182,7 @@ fn main() -> ExitCode {
         None => cli.run,
     };
     match run(&args) {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::from(100),
+        Ok(code) => ExitCode::from(code),
         Err(error) => {
             eprintln!("error: {error:#}");
             ExitCode::from(2)
@@ -242,7 +264,7 @@ fn seconds(duration: f64) -> String {
     }
 }
 
-fn run(args: &RunArgs) -> Result<bool> {
+fn run(args: &RunArgs) -> Result<u8> {
     let opts =
         CargoOpts { manifest_path: args.manifest_path.as_ref(), packages: &args.packages, release: args.release };
     let profile = if args.release { "release" } else { "dev" };
@@ -357,9 +379,31 @@ fn run(args: &RunArgs) -> Result<bool> {
     let (mut done, mut peak_concurrency, mut total_cpu) = (0, 0, Duration::ZERO);
     let mut eta = predicted;
     let mut eta_at = Instant::now();
+    // Interrupts acted on so far, and the tests that were given up because of them.
+    let (mut interrupts, mut not_run) = (0, 0);
 
+    catch_interrupts();
     std::thread::scope(|scope| -> Result<()> {
         loop {
+            let received = INTERRUPTS.load(Ordering::Relaxed);
+            if received > interrupts {
+                if interrupts == 0 {
+                    not_run = queue.len() + running.len();
+                    queue.clear();
+                    if !running.is_empty() {
+                        eprintln!("\nInterrupted. Stopping {} tests; interrupt again to kill them.", running.len());
+                    }
+                    running.iter_mut().for_each(Running::stop);
+                }
+                if received > 1 {
+                    for run in &mut running {
+                        run.stage = Stage::Terminating;
+                        run.stop();
+                    }
+                }
+                interrupts = received;
+            }
+
             while let Some(position) = sched::pick(&queue, &needs, &used, &budget) {
                 let index = queue.remove(position);
                 used.add(&needs[index]);
@@ -385,18 +429,15 @@ fn run(args: &RunArgs) -> Result<bool> {
                 return Ok(());
             }
 
-            // Wait for a test to finish, or for the next one to run out of time.
+            // Wait for a test to finish, for the next one to run out of time, or for Ctrl-C.
             let next_deadline = running.iter().filter(|run| run.stage != Stage::Killed).map(|run| run.deadline).min();
-            let received = match next_deadline {
-                Some(deadline) => receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())),
-                None => receiver.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
-            };
-            let (index, outcome) = match received {
+            let patience = next_deadline.map_or(POLL, |deadline| deadline.saturating_duration_since(Instant::now()));
+            let (index, outcome) = match receiver.recv_timeout(patience.min(POLL)) {
                 Ok(message) => message,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let now = Instant::now();
-                    for run in running.iter_mut().filter(|run| run.deadline <= now) {
-                        run.timed_out = true;
+                    for run in running.iter_mut().filter(|run| run.stage != Stage::Killed && run.deadline <= now) {
+                        run.timed_out = interrupts == 0;
                         run.stop();
                     }
                     continue;
@@ -408,6 +449,10 @@ fn run(args: &RunArgs) -> Result<bool> {
             let Running { concurrent, timed_out, .. } = running.swap_remove(position);
             outcome.passed &= !timed_out;
             used.remove(&needs[index]);
+            if interrupts > 0 {
+                // The test was stopped, so its result and measurements mean nothing.
+                continue;
+            }
             done += 1;
             total_cpu += outcome.cpu;
             db.record(&Record {
@@ -465,16 +510,25 @@ fn run(args: &RunArgs) -> Result<bool> {
         eprintln!("\n--- {what}: {} ---\n{}", label(&tests[*index]), output.trim_end());
     }
     let elapsed = started.elapsed().as_secs_f64();
+    let interrupted = interrupts > 0;
     eprintln!(
-        "\n{} passed, {} failed{skipped_note} in {}{}; {} of CPU time, up to {} tests at once",
-        tests.len() - failures.len(),
+        "\n{}{} passed, {} failed{}{skipped_note} in {}{}; {} of CPU time, up to {} tests at once",
+        if interrupted { "Interrupted: " } else { "" },
+        done - failures.len(),
         failures.len(),
+        if interrupted { format!(", {not_run} not run") } else { String::new() },
         seconds(elapsed),
-        predicted.map(|eta| format!(" (estimated {})", seconds(eta))).unwrap_or_default(),
+        predicted.filter(|_| !interrupted).map(|eta| format!(" (estimated {})", seconds(eta))).unwrap_or_default(),
         seconds(total_cpu.as_secs_f64()),
         peak_concurrency,
     );
-    Ok(failures.is_empty())
+    Ok(if interrupted {
+        EXIT_INTERRUPTED
+    } else if failures.is_empty() {
+        0
+    } else {
+        EXIT_FAILED
+    })
 }
 
 fn read_log(path: &Path) -> String {
