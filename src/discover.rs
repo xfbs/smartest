@@ -3,7 +3,8 @@
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
@@ -13,8 +14,9 @@ pub struct TestBinary {
     pub path: PathBuf,
     /// Directory of the package's Cargo.toml; cargo runs tests from there.
     pub manifest_dir: PathBuf,
-    /// Extra environment for the tests: `CARGO_BIN_EXE_<name>` for integration tests.
-    pub env: Vec<(String, PathBuf)>,
+    /// The environment cargo would give the tests: `CARGO_PKG_*`, the library
+    /// search path, and `CARGO_BIN_EXE_<name>` for integration tests.
+    pub env: Vec<(String, OsString)>,
 }
 
 pub struct TestCase {
@@ -53,8 +55,54 @@ fn cargo() -> Command {
     Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
 }
 
-/// Map package id to package name.
-fn package_names(opts: &CargoOpts) -> Result<HashMap<String, String>> {
+struct Package {
+    name: String,
+    /// `CARGO_PKG_*` and `CARGO_MANIFEST_*`, as cargo sets them for `cargo test`.
+    env: Vec<(String, OsString)>,
+}
+
+struct Workspace {
+    /// By package id.
+    packages: HashMap<String, Package>,
+    target_dir: PathBuf,
+}
+
+fn package_env(package: &Value) -> Vec<(String, OsString)> {
+    let text = |field: &str| package[field].as_str().unwrap_or_default().to_string();
+    let version = text("version");
+    // major.minor.patch[-pre][+build]
+    let core = version.split(['-', '+']).next().unwrap_or_default();
+    let mut parts = core.split('.');
+    let mut part = || parts.next().unwrap_or_default().to_string();
+    let (major, minor, patch) = (part(), part(), part());
+    let pre = version.split('+').next().unwrap_or_default().split_once('-').map(|(_, pre)| pre).unwrap_or_default();
+    let authors: Vec<&str> = package["authors"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let manifest = PathBuf::from(text("manifest_path"));
+    let mut env: Vec<(String, OsString)> = [
+        ("CARGO_PKG_NAME", text("name")),
+        ("CARGO_PKG_VERSION", version.clone()),
+        ("CARGO_PKG_VERSION_MAJOR", major),
+        ("CARGO_PKG_VERSION_MINOR", minor),
+        ("CARGO_PKG_VERSION_PATCH", patch),
+        ("CARGO_PKG_VERSION_PRE", pre.to_string()),
+        ("CARGO_PKG_AUTHORS", authors.join(":")),
+        ("CARGO_PKG_DESCRIPTION", text("description")),
+        ("CARGO_PKG_HOMEPAGE", text("homepage")),
+        ("CARGO_PKG_REPOSITORY", text("repository")),
+        ("CARGO_PKG_LICENSE", text("license")),
+        ("CARGO_PKG_LICENSE_FILE", text("license_file")),
+        ("CARGO_PKG_RUST_VERSION", text("rust_version")),
+        ("CARGO_PKG_README", text("readme")),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_string(), value.into()))
+    .collect();
+    env.push(("CARGO_MANIFEST_DIR".into(), manifest.parent().unwrap_or(Path::new("")).into()));
+    env.push(("CARGO_MANIFEST_PATH".into(), manifest.into()));
+    env
+}
+
+fn workspace(opts: &CargoOpts) -> Result<Workspace> {
     let mut cmd = cargo();
     cmd.args(["metadata", "--format-version", "1", "--no-deps"]);
     opts.apply(&mut cmd, false);
@@ -63,18 +111,30 @@ fn package_names(opts: &CargoOpts) -> Result<HashMap<String, String>> {
         bail!("cargo metadata failed");
     }
     let metadata: Value = serde_json::from_slice(&output.stdout)?;
-    let mut names = HashMap::new();
+    let mut packages = HashMap::new();
     for package in metadata["packages"].as_array().into_iter().flatten() {
         if let (Some(id), Some(name)) = (package["id"].as_str(), package["name"].as_str()) {
-            names.insert(id.to_string(), name.to_string());
+            packages.insert(id.to_string(), Package { name: name.to_string(), env: package_env(package) });
         }
     }
-    Ok(names)
+    Ok(Workspace { packages, target_dir: metadata["target_directory"].as_str().unwrap_or_default().into() })
+}
+
+/// Name of the variable the dynamic linker reads its search path from.
+const LIBRARY_PATH: &str = if cfg!(target_os = "macos") { "DYLD_FALLBACK_LIBRARY_PATH" } else { "LD_LIBRARY_PATH" };
+
+/// Where the standard library's shared objects are. Tests that link to a
+/// dylib or proc-macro crate need it on the library search path.
+fn sysroot_libdir(dir: &Path) -> Option<PathBuf> {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let output = Command::new(rustc).args(["--print", "target-libdir"]).current_dir(dir).output().ok()?;
+    let path = String::from_utf8(output.stdout).ok()?;
+    (output.status.success() && !path.trim().is_empty()).then(|| path.trim().into())
 }
 
 /// Compile all test binaries. Cargo's own progress output goes to the terminal.
 pub fn build(opts: &CargoOpts) -> Result<Vec<TestBinary>> {
-    let names = package_names(opts)?;
+    let workspace = workspace(opts)?;
     let mut cmd = cargo();
     cmd.args(["test", "--no-run", "--message-format=json-render-diagnostics"]);
     opts.apply(&mut cmd, true);
@@ -83,24 +143,39 @@ pub fn build(opts: &CargoOpts) -> Result<Vec<TestBinary>> {
         bail!("build failed");
     }
 
-    let messages: Vec<Value> = output
+    let mut messages: Vec<Value> = output
         .stdout
         .split(|&b| b == b'\n')
         .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-        .filter(|message| message["reason"] == "compiler-artifact" && message["executable"].is_string())
         .collect();
+
+    // Cargo puts these on the library search path when it runs a test:
+    // directories that build scripts link from (inside the target directory
+    // only), then the directories of the build, then the standard library's.
+    let mut library_dirs: Vec<PathBuf> = Vec::new();
+    for message in messages.iter().filter(|message| message["reason"] == "build-script-executed") {
+        for path in message["linked_paths"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            // The form is `[kind=]path`.
+            let path = PathBuf::from(path.split_once('=').map_or(path, |(_, path)| path));
+            if path.starts_with(&workspace.target_dir) && !library_dirs.contains(&path) {
+                library_dirs.push(path);
+            }
+        }
+    }
+    let sysroot = sysroot_libdir(opts.manifest_path.and_then(|path| path.parent()).unwrap_or(Path::new(".")));
+    messages.retain(|message| message["reason"] == "compiler-artifact" && message["executable"].is_string());
 
     // Cargo gives integration tests the path of each binary of their package
     // at compile time only (`env!`). Some crates, such as assert_cmd, look
     // for it when the test runs, so it is set then as well, like nextest does.
-    let mut bin_env: HashMap<&str, Vec<(String, PathBuf)>> = HashMap::new();
+    let mut bin_env: HashMap<&str, Vec<(String, OsString)>> = HashMap::new();
     for message in &messages {
         let kinds = message["target"]["kind"].as_array().cloned().unwrap_or_default();
         if message["profile"]["test"] == true || !kinds.iter().any(|k| k == "bin") {
             continue;
         }
         let name = message["target"]["name"].as_str().unwrap_or_default();
-        let path = PathBuf::from(message["executable"].as_str().unwrap_or_default());
+        let path = OsString::from(message["executable"].as_str().unwrap_or_default());
         let env = bin_env.entry(message["package_id"].as_str().unwrap_or_default()).or_default();
         env.push((format!("CARGO_BIN_EXE_{name}"), path.clone()));
         if name.contains('-') {
@@ -115,7 +190,8 @@ pub fn build(opts: &CargoOpts) -> Result<Vec<TestBinary>> {
         }
         let Some(path) = message["executable"].as_str() else { continue };
         let package_id = message["package_id"].as_str().unwrap_or_default();
-        let package = names.get(package_id).cloned().unwrap_or_else(|| package_id.to_string());
+        let known = workspace.packages.get(package_id);
+        let package = known.map_or_else(|| package_id.to_string(), |package| package.name.clone());
         let target = message["target"]["name"].as_str().unwrap_or_default();
         let kinds = message["target"]["kind"].as_array().cloned().unwrap_or_default();
         let is_lib = kinds.iter().any(|k| matches!(k.as_str(), Some("lib" | "rlib" | "proc-macro")));
@@ -124,10 +200,28 @@ pub fn build(opts: &CargoOpts) -> Result<Vec<TestBinary>> {
             .map(PathBuf::from)
             .unwrap_or_default();
         let is_integration = kinds.iter().any(|k| matches!(k.as_str(), Some("test" | "bench")));
-        let env = if is_integration { bin_env.get(package_id).cloned().unwrap_or_default() } else { Vec::new() };
+        let mut env = known.map(|package| package.env.clone()).unwrap_or_default();
+        if is_integration {
+            env.extend(bin_env.get(package_id).cloned().unwrap_or_default());
+        }
+        let path = PathBuf::from(path);
+        let mut dirs = library_dirs.clone();
+        // The test binary is in `<target>/<profile>/deps`, or with cargo's
+        // newer layout somewhere below `<target>/<profile>/build`.
+        if let Some(deps) = path.ancestors().find(|dir| dir.ends_with("deps")) {
+            dirs.push(deps.into());
+            dirs.extend(deps.parent().map(PathBuf::from));
+        } else if let Some(build) = path.ancestors().find(|dir| dir.ends_with("build")) {
+            dirs.extend(build.parent().map(PathBuf::from));
+        }
+        dirs.extend(sysroot.clone());
+        dirs.extend(std::env::var_os(LIBRARY_PATH).iter().flat_map(std::env::split_paths));
+        if let Ok(joined) = std::env::join_paths(dirs) {
+            env.push((LIBRARY_PATH.into(), joined));
+        }
         binaries.push(TestBinary {
             id: if is_lib { package } else { format!("{package}::{target}") },
-            path: path.into(),
+            path,
             manifest_dir,
             env,
         });
@@ -150,10 +244,9 @@ pub fn run_id() -> &'static str {
 pub fn command(binary: &TestBinary) -> Command {
     let mut cmd = Command::new(&binary.path);
     cmd.current_dir(&binary.manifest_dir)
-        .env("CARGO_MANIFEST_DIR", &binary.manifest_dir)
         .env("SMARTEST_RUN_ID", run_id())
         .env("NEXTEST_RUN_ID", run_id())
-        .envs(binary.env.iter().map(|(name, path)| (name, path)))
+        .envs(binary.env.iter().map(|(name, value)| (name, value)))
         .stdin(Stdio::null());
     cmd
 }
