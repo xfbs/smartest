@@ -75,8 +75,15 @@ fn package_env(package: &Value) -> Vec<(String, OsString)> {
     let mut parts = core.split('.');
     let mut part = || parts.next().unwrap_or_default().to_string();
     let (major, minor, patch) = (part(), part(), part());
-    let pre = version.split('+').next().unwrap_or_default().split_once('-').map(|(_, pre)| pre).unwrap_or_default();
-    let authors: Vec<&str> = package["authors"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let pre = version
+        .split('+')
+        .next()
+        .unwrap_or_default()
+        .split_once('-')
+        .map(|(_, pre)| pre)
+        .unwrap_or_default();
+    let authors: Vec<&str> =
+        package["authors"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let manifest = PathBuf::from(text("manifest_path"));
     let mut env: Vec<(String, OsString)> = [
         ("CARGO_PKG_NAME", text("name")),
@@ -114,20 +121,28 @@ fn workspace(opts: &CargoOpts) -> Result<Workspace> {
     let mut packages = HashMap::new();
     for package in metadata["packages"].as_array().into_iter().flatten() {
         if let (Some(id), Some(name)) = (package["id"].as_str(), package["name"].as_str()) {
-            packages.insert(id.to_string(), Package { name: name.to_string(), env: package_env(package) });
+            packages.insert(
+                id.to_string(),
+                Package { name: name.to_string(), env: package_env(package) },
+            );
         }
     }
-    Ok(Workspace { packages, target_dir: metadata["target_directory"].as_str().unwrap_or_default().into() })
+    Ok(Workspace {
+        packages,
+        target_dir: metadata["target_directory"].as_str().unwrap_or_default().into(),
+    })
 }
 
 /// Name of the variable the dynamic linker reads its search path from.
-const LIBRARY_PATH: &str = if cfg!(target_os = "macos") { "DYLD_FALLBACK_LIBRARY_PATH" } else { "LD_LIBRARY_PATH" };
+const LIBRARY_PATH: &str =
+    if cfg!(target_os = "macos") { "DYLD_FALLBACK_LIBRARY_PATH" } else { "LD_LIBRARY_PATH" };
 
 /// Where the standard library's shared objects are. Tests that link to a
 /// dylib or proc-macro crate need it on the library search path.
 fn sysroot_libdir(dir: &Path) -> Option<PathBuf> {
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let output = Command::new(rustc).args(["--print", "target-libdir"]).current_dir(dir).output().ok()?;
+    let output =
+        Command::new(rustc).args(["--print", "target-libdir"]).current_dir(dir).output().ok()?;
     let path = String::from_utf8(output.stdout).ok()?;
     (output.status.success() && !path.trim().is_empty()).then(|| path.trim().into())
 }
@@ -143,15 +158,20 @@ pub fn build(opts: &CargoOpts) -> Result<Vec<TestBinary>> {
         bail!("build failed");
     }
 
-    let mut messages: Vec<Value> =
-        output.stdout.split(|&b| b == b'\n').filter_map(|line| serde_json::from_slice::<Value>(line).ok()).collect();
+    let mut messages: Vec<Value> = output
+        .stdout
+        .split(|&b| b == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .collect();
 
     // Cargo puts these on the library search path when it runs a test:
     // directories that build scripts link from (inside the target directory
     // only), then the directories of the build, then the standard library's.
     let mut library_dirs: Vec<PathBuf> = Vec::new();
     for message in messages.iter().filter(|message| message["reason"] == "build-script-executed") {
-        for path in message["linked_paths"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        for path in
+            message["linked_paths"].as_array().into_iter().flatten().filter_map(Value::as_str)
+        {
             // The form is `[kind=]path`.
             let path = PathBuf::from(path.split_once('=').map_or(path, |(_, path)| path));
             if path.starts_with(&workspace.target_dir) && !library_dirs.contains(&path) {
@@ -159,8 +179,11 @@ pub fn build(opts: &CargoOpts) -> Result<Vec<TestBinary>> {
             }
         }
     }
-    let sysroot = sysroot_libdir(opts.manifest_path.and_then(|path| path.parent()).unwrap_or(Path::new(".")));
-    messages.retain(|message| message["reason"] == "compiler-artifact" && message["executable"].is_string());
+    let sysroot =
+        sysroot_libdir(opts.manifest_path.and_then(|path| path.parent()).unwrap_or(Path::new(".")));
+    messages.retain(|message| {
+        message["reason"] == "compiler-artifact" && message["executable"].is_string()
+    });
 
     // Cargo gives integration tests the path of each binary of their package
     // at compile time only (`env!`). Some crates, such as assert_cmd, look
@@ -191,7 +214,8 @@ pub fn build(opts: &CargoOpts) -> Result<Vec<TestBinary>> {
         let package = known.map_or_else(|| package_id.to_string(), |package| package.name.clone());
         let target = message["target"]["name"].as_str().unwrap_or_default();
         let kinds = message["target"]["kind"].as_array().cloned().unwrap_or_default();
-        let is_lib = kinds.iter().any(|k| matches!(k.as_str(), Some("lib" | "rlib" | "proc-macro")));
+        let is_lib =
+            kinds.iter().any(|k| matches!(k.as_str(), Some("lib" | "rlib" | "proc-macro")));
         let manifest_dir = PathBuf::from(message["manifest_path"].as_str().unwrap_or_default())
             .parent()
             .map(PathBuf::from)
@@ -274,9 +298,11 @@ pub fn list(binaries: &[TestBinary]) -> Vec<TestCase> {
             Ok(all.into_iter().map(|name| (ignored.contains(&name), name)).collect::<Vec<_>>())
         });
         match listed {
-            Ok(names) => {
-                tests.extend(names.into_iter().map(|(ignored, name)| TestCase { binary: index, name, ignored }))
-            }
+            Ok(names) => tests.extend(names.into_iter().map(|(ignored, name)| TestCase {
+                binary: index,
+                name,
+                ignored,
+            })),
             Err(error) => eprintln!("warning: skipping {error:#}"),
         }
     }

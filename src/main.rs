@@ -33,16 +33,19 @@ const POLL: Duration = Duration::from_millis(100);
 const EXIT_FAILED: u8 = 100;
 const EXIT_INTERRUPTED: u8 = 130;
 
-/// Number of SIGINT, SIGTERM and SIGHUP received so far.
+/// How far the run has been told to stop: 1 is to start no more tests and
+/// wait for the running ones, 2 is to stop them, 3 and more is to kill them.
 static INTERRUPTS: AtomicUsize = AtomicUsize::new(0);
 
-extern "C" fn count_interrupt(_signal: libc::c_int) {
-    INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+extern "C" fn count_interrupt(signal: libc::c_int) {
+    // Ctrl-C goes one step at a time. SIGTERM and SIGHUP come from senders
+    // that don't ask twice and may kill us soon, so they skip the waiting.
+    INTERRUPTS.fetch_add(if signal == libc::SIGINT { 1 } else { 2 }, Ordering::Relaxed);
 }
 
-/// From here on, the first Ctrl-C stops the tests and the run still ends
-/// with a summary. Tests are in their own process groups, so the terminal
-/// does not deliver Ctrl-C to them.
+/// From here on, an interrupt ends the run in steps, and always with a
+/// summary. Tests are in their own process groups, so the terminal does not
+/// deliver Ctrl-C to them.
 fn catch_interrupts() {
     let handler = count_interrupt as extern "C" fn(libc::c_int) as libc::sighandler_t;
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
@@ -52,7 +55,12 @@ fn catch_interrupts() {
 
 /// Build and run tests, scheduled by their measured CPU and memory use
 #[derive(Parser)]
-#[command(name = "cargo-smartest", bin_name = "cargo smartest", version, args_conflicts_with_subcommands = true)]
+#[command(
+    name = "cargo-smartest",
+    bin_name = "cargo smartest",
+    version,
+    args_conflicts_with_subcommands = true
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -144,6 +152,8 @@ struct Running {
     /// When to take the next step against it: SIGTERM, then SIGKILL.
     deadline: Instant,
     timed_out: bool,
+    /// Stopped because the run was interrupted, so its result means nothing.
+    interrupted: bool,
 }
 
 impl Running {
@@ -198,7 +208,9 @@ fn mem_available_kb() -> Result<u64> {
     let meminfo = std::fs::read_to_string("/proc/meminfo")?;
     meminfo
         .lines()
-        .find_map(|line| line.strip_prefix("MemAvailable:")?.trim().strip_suffix("kB")?.trim().parse().ok())
+        .find_map(|line| {
+            line.strip_prefix("MemAvailable:")?.trim().strip_suffix("kB")?.trim().parse().ok()
+        })
         .context("no MemAvailable in /proc/meminfo")
 }
 
@@ -269,14 +281,18 @@ fn seconds(duration: f64) -> String {
 }
 
 fn run(args: &RunArgs) -> Result<u8> {
-    let opts =
-        CargoOpts { manifest_path: args.manifest_path.as_ref(), packages: &args.packages, release: args.release };
+    let opts = CargoOpts {
+        manifest_path: args.manifest_path.as_ref(),
+        packages: &args.packages,
+        release: args.release,
+    };
     let profile = if args.release { "release" } else { "dev" };
     let binaries = discover::build(&opts)?;
     let mut tests = discover::list(&binaries);
     let label = |test: &TestCase| format!("{} {}", binaries[test.binary].id, test.name);
     if !args.filters.is_empty() {
-        tests.retain(|test| args.filters.iter().any(|filter| label(test).contains(filter.as_str())));
+        tests
+            .retain(|test| args.filters.iter().any(|filter| label(test).contains(filter.as_str())));
     }
     let matching = tests.len();
     tests.retain(|test| args.include_ignored || test.ignored == args.ignored);
@@ -292,8 +308,10 @@ fn run(args: &RunArgs) -> Result<u8> {
 
     let db = Db::open()?;
     let history = if args.naive { Default::default() } else { db.estimates(profile)? };
-    let known: Vec<Option<Estimate>> =
-        tests.iter().map(|test| history.get(&(binaries[test.binary].id.clone(), test.name.clone())).copied()).collect();
+    let known: Vec<Option<Estimate>> = tests
+        .iter()
+        .map(|test| history.get(&(binaries[test.binary].id.clone(), test.name.clone())).copied())
+        .collect();
     let unknown = known.iter().filter(|estimate| estimate.is_none()).count();
 
     let cores = std::thread::available_parallelism()?.get() as f64;
@@ -346,7 +364,9 @@ fn run(args: &RunArgs) -> Result<u8> {
         .iter()
         .map(|estimate| match (args.timeout, estimate) {
             (Some(seconds), _) => Duration::from_secs_f64(seconds),
-            (None, Some(estimate)) => Duration::from_secs_f64(estimate.max_wall * TIMEOUT_FACTOR).max(MIN_TIMEOUT),
+            (None, Some(estimate)) => {
+                Duration::from_secs_f64(estimate.max_wall * TIMEOUT_FACTOR).max(MIN_TIMEOUT)
+            }
             (None, None) => DEFAULT_TIMEOUT,
         })
         .collect();
@@ -355,7 +375,9 @@ fn run(args: &RunArgs) -> Result<u8> {
     let mut queue: Vec<usize> = (0..tests.len()).collect();
     if !args.naive {
         queue.sort_by(|&a, &b| {
-            (known[a].is_some(), -needs[a].wall).partial_cmp(&(known[b].is_some(), -needs[b].wall)).unwrap()
+            (known[a].is_some(), -needs[a].wall)
+                .partial_cmp(&(known[b].is_some(), -needs[b].wall))
+                .unwrap()
         });
     }
 
@@ -367,7 +389,9 @@ fn run(args: &RunArgs) -> Result<u8> {
     } else {
         eprint!(", budget {} cores and {} MiB", budget.cpu, budget.mem_kb / 1024);
         match predicted {
-            Some(eta) if unknown > 0 => eprintln!(", estimated {} ({unknown} tests without history)", seconds(eta)),
+            Some(eta) if unknown > 0 => {
+                eprintln!(", estimated {} ({unknown} tests without history)", seconds(eta))
+            }
             Some(eta) => eprintln!(", estimated {}", seconds(eta)),
             None => eprintln!(", no history yet so no estimate"),
         }
@@ -389,31 +413,43 @@ fn run(args: &RunArgs) -> Result<u8> {
     let (mut done, mut peak_concurrency, mut total_cpu) = (0, 0, Duration::ZERO);
     let mut eta = predicted;
     let mut eta_at = Instant::now();
-    // Interrupts acted on so far, and the tests that were given up because of them.
+    // How far the run has stopped already (see `INTERRUPTS`), and the tests given up because of it.
     let (mut interrupts, mut not_run) = (0, 0);
 
     catch_interrupts();
     std::thread::scope(|scope| -> Result<()> {
         loop {
-            let received = INTERRUPTS.load(Ordering::Relaxed);
-            if received > interrupts {
+            let level = INTERRUPTS.load(Ordering::Relaxed).min(3);
+            if level > interrupts {
                 if interrupts == 0 {
-                    // Tests that were waiting for another attempt stay failed.
-                    not_run = if round == 1 { queue.len() + running.len() } else { 0 };
-                    failures.extend(awaiting.drain(..).chain(retry.drain(..)));
+                    // Nothing new starts. Tests that were waiting for another attempt stay failed.
+                    not_run = if round == 1 { queue.len() } else { 0 };
+                    let (queued, started) = awaiting
+                        .drain(..)
+                        .partition(|failure: &(usize, String, String)| queue.contains(&failure.0));
+                    awaiting = started;
+                    failures.extend(queued.into_iter().chain(retry.drain(..)));
                     queue.clear();
-                    if !running.is_empty() {
-                        eprintln!("\nInterrupted. Stopping {} tests; interrupt again to kill them.", running.len());
-                    }
-                    running.iter_mut().for_each(Running::stop);
                 }
-                if received > 1 {
-                    for run in &mut running {
+                if !running.is_empty() {
+                    let (now, next) = match level {
+                        1 => ("Waiting for", "; interrupt again to stop them"),
+                        2 => ("Stopping", "; interrupt again to kill them"),
+                        _ => ("Killing", ""),
+                    };
+                    eprintln!("\nInterrupted. {now} {} running tests{next}.", running.len());
+                }
+                for run in running.iter_mut().filter(|run| level >= 2 && run.stage != Stage::Killed)
+                {
+                    run.interrupted |= run.stage == Stage::Running;
+                    if level >= 3 {
                         run.stage = Stage::Terminating;
+                    }
+                    if run.interrupted || level >= 3 {
                         run.stop();
                     }
                 }
-                interrupts = received;
+                interrupts = level;
             }
 
             while let Some(position) = sched::pick(&queue, &needs, &used, &budget) {
@@ -433,6 +469,7 @@ fn run(args: &RunArgs) -> Result<u8> {
                     stage: Stage::Running,
                     deadline: since + timeouts[index],
                     timed_out: false,
+                    interrupted: false,
                 });
                 let sender = sender.clone();
                 scope.spawn(move || sender.send((index, wait(pid, &reap, since, log))));
@@ -452,14 +489,22 @@ fn run(args: &RunArgs) -> Result<u8> {
             }
 
             // Wait for a test to finish, for the next one to run out of time, or for Ctrl-C.
-            let next_deadline = running.iter().filter(|run| run.stage != Stage::Killed).map(|run| run.deadline).min();
-            let patience = next_deadline.map_or(POLL, |deadline| deadline.saturating_duration_since(Instant::now()));
+            let next_deadline = running
+                .iter()
+                .filter(|run| run.stage != Stage::Killed)
+                .map(|run| run.deadline)
+                .min();
+            let patience = next_deadline
+                .map_or(POLL, |deadline| deadline.saturating_duration_since(Instant::now()));
             let (index, outcome) = match receiver.recv_timeout(patience.min(POLL)) {
                 Ok(message) => message,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let now = Instant::now();
-                    for run in running.iter_mut().filter(|run| run.stage != Stage::Killed && run.deadline <= now) {
-                        run.timed_out = interrupts == 0;
+                    for run in running
+                        .iter_mut()
+                        .filter(|run| run.stage != Stage::Killed && run.deadline <= now)
+                    {
+                        run.timed_out |= run.stage == Stage::Running;
                         run.stop();
                     }
                     continue;
@@ -468,11 +513,15 @@ fn run(args: &RunArgs) -> Result<u8> {
             };
             let mut outcome = outcome?;
             let position = running.iter().position(|run| run.test == index).unwrap();
-            let Running { concurrent, timed_out, .. } = running.swap_remove(position);
+            let Running { concurrent, timed_out, interrupted, .. } = running.swap_remove(position);
             outcome.passed &= !timed_out;
             used.remove(&needs[index]);
-            if interrupts > 0 {
+            if interrupted {
                 // The test was stopped, so its result and measurements mean nothing.
+                match awaiting.iter().position(|failure| failure.0 == index) {
+                    Some(position) => failures.push(awaiting.swap_remove(position)),
+                    None => not_run += 1,
+                }
                 continue;
             }
             awaiting.retain(|failure| failure.0 != index);
@@ -494,7 +543,12 @@ fn run(args: &RunArgs) -> Result<u8> {
             if have_eta && (eta_at.elapsed() > Duration::from_millis(500) || queue.is_empty()) {
                 let in_flight: Vec<(f64, Estimate)> = running
                     .iter()
-                    .map(|run| ((needs[run.test].wall - run.since.elapsed().as_secs_f64()).max(0.0), needs[run.test]))
+                    .map(|run| {
+                        (
+                            (needs[run.test].wall - run.since.elapsed().as_secs_f64()).max(0.0),
+                            needs[run.test],
+                        )
+                    })
                     .collect();
                 eta = Some(sched::simulate(&queue, &needs, &in_flight, &budget));
                 eta_at = Instant::now();
@@ -527,7 +581,11 @@ fn run(args: &RunArgs) -> Result<u8> {
                     "FAIL".into()
                 };
                 let failure = (index, what, read_log(&outcome.log));
-                if round <= args.retries { retry.push(failure) } else { failures.push(failure) }
+                if round <= args.retries && interrupts == 0 {
+                    retry.push(failure)
+                } else {
+                    failures.push(failure)
+                }
             } else if round > 1 {
                 flaky.push((index, round));
             }
@@ -554,7 +612,10 @@ fn run(args: &RunArgs) -> Result<u8> {
         failures.len(),
         if interrupted { format!(", {not_run} not run") } else { String::new() },
         seconds(elapsed),
-        predicted.filter(|_| !interrupted).map(|eta| format!(" (estimated {})", seconds(eta))).unwrap_or_default(),
+        predicted
+            .filter(|_| !interrupted)
+            .map(|eta| format!(" (estimated {})", seconds(eta)))
+            .unwrap_or_default(),
         seconds(total_cpu.as_secs_f64()),
         peak_concurrency,
     );
@@ -568,5 +629,7 @@ fn run(args: &RunArgs) -> Result<u8> {
 }
 
 fn read_log(path: &Path) -> String {
-    std::fs::read(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default()
+    std::fs::read(path)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default()
 }

@@ -43,9 +43,9 @@ pub fn default_path() -> PathBuf {
     if let Some(path) = std::env::var_os("SMARTEST_DB") {
         return path.into();
     }
-    let state = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state"));
+    let state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state")
+    });
     state.join("smartest/history.db")
 }
 
@@ -55,7 +55,8 @@ impl Db {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let conn = Connection::open(&path).with_context(|| format!("opening {}", path.display()))?;
+        let conn =
+            Connection::open(&path).with_context(|| format!("opening {}", path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         // One row is written per test; don't sync the disk for each of them.
         conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -114,7 +115,11 @@ impl Db {
         let rows = statement.query_map(params![profile, WINDOW as i64], |row| {
             Ok((
                 (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
-                (row.get::<_, f64>(2)? / 1e6, row.get::<_, f64>(3)? / 1e6, row.get::<_, i64>(4)? as u64),
+                (
+                    row.get::<_, f64>(2)? / 1e6,
+                    row.get::<_, f64>(3)? / 1e6,
+                    row.get::<_, i64>(4)? as u64,
+                ),
             ))
         })?;
         for row in rows {

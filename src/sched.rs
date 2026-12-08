@@ -54,7 +54,12 @@ pub fn pick(queue: &[usize], needs: &[Estimate], used: &Used, budget: &Budget) -
 
 /// Predict how many seconds it takes to finish `running` (seconds left, need)
 /// and then everything in `queue`.
-pub fn simulate(queue: &[usize], needs: &[Estimate], running: &[(f64, Estimate)], budget: &Budget) -> f64 {
+pub fn simulate(
+    queue: &[usize],
+    needs: &[Estimate],
+    running: &[(f64, Estimate)],
+    budget: &Budget,
+) -> f64 {
     let mut queue = queue.to_vec();
     let mut running: Vec<(f64, Estimate)> = running.to_vec();
     let mut used = Used::default();
@@ -68,7 +73,8 @@ pub fn simulate(queue: &[usize], needs: &[Estimate], running: &[(f64, Estimate)]
             used.add(&need);
             running.push((now + need.wall, need));
         }
-        let Some(next) = (0..running.len()).min_by(|&a, &b| running[a].0.total_cmp(&running[b].0)) else {
+        let Some(next) = (0..running.len()).min_by(|&a, &b| running[a].0.total_cmp(&running[b].0))
+        else {
             return now;
         };
         let (finished_at, need) = running.swap_remove(next);
