@@ -8,15 +8,24 @@ use db::{Db, Estimate, Record};
 use discover::{CargoOpts, TestBinary, TestCase};
 use sched::{Budget, Used};
 use std::fs::File;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 /// Memory assumed for a test without history when no other test has history either.
 const DEFAULT_MEM_KB: u64 = 100 * 1024;
 /// Share of the currently available memory that tests may use by default.
 const MEMORY_SHARE: f64 = 0.8;
+/// A test may take this many times its longest recent run before it is stopped.
+const TIMEOUT_FACTOR: f64 = 10.0;
+/// No test with history is stopped earlier than this.
+const MIN_TIMEOUT: Duration = Duration::from_secs(60);
+/// Timeout for a test without history.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
+/// Time a test gets to exit after SIGTERM, before SIGKILL.
+const GRACE: Duration = Duration::from_secs(5);
 
 /// Build and run tests, scheduled by their measured CPU and memory use
 #[derive(Parser)]
@@ -64,6 +73,10 @@ struct RunArgs {
     /// This is what a conventional runner does; use it as a baseline.
     #[arg(long, conflicts_with = "serial")]
     naive: bool,
+    /// Stop a test after this many seconds (default: 10 times its longest
+    /// recent run and at least 60 s; 300 s for a test without history)
+    #[arg(long, value_name = "SECONDS")]
+    timeout: Option<f64>,
 }
 
 struct Outcome {
@@ -72,6 +85,66 @@ struct Outcome {
     cpu: Duration,
     max_rss_kb: u64,
     log: PathBuf,
+}
+
+/// Shared between the thread that waits for a test and the one that may stop it.
+#[derive(Default)]
+struct Reap {
+    /// The process is gone and its pid may belong to something else by now.
+    reaped: bool,
+    /// The test was told to stop, so what is left of its process group is killed.
+    signalled: bool,
+}
+
+#[derive(PartialEq)]
+enum Stage {
+    Running,
+    /// SIGTERM was sent.
+    Terminating,
+    /// SIGKILL was sent.
+    Killed,
+}
+
+/// A test process that has not finished yet.
+struct Running {
+    test: usize,
+    since: Instant,
+    /// Tests running when this one started, itself included.
+    concurrent: usize,
+    pid: libc::pid_t,
+    reap: Arc<Mutex<Reap>>,
+    stage: Stage,
+    /// When to take the next step against it: SIGTERM, then SIGKILL.
+    deadline: Instant,
+    timed_out: bool,
+}
+
+impl Running {
+    /// Send `signal` to the test and everything it started.
+    fn signal(&self, signal: libc::c_int) {
+        let mut reap = self.reap.lock().unwrap();
+        if !reap.reaped {
+            reap.signalled = true;
+            // The test is the leader of its own process group.
+            unsafe { libc::kill(-self.pid, signal) };
+        }
+    }
+
+    /// Stop the test: SIGTERM first, SIGKILL if it is still there after `GRACE`.
+    fn stop(&mut self) {
+        match self.stage {
+            Stage::Running => {
+                self.signal(libc::SIGTERM);
+                self.stage = Stage::Terminating;
+                self.deadline = Instant::now() + GRACE;
+            }
+            Stage::Terminating => {
+                self.signal(libc::SIGKILL);
+                self.stage = Stage::Killed;
+            }
+            Stage::Killed => {}
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -103,34 +176,58 @@ fn mem_available_kb() -> Result<u64> {
         .context("no MemAvailable in /proc/meminfo")
 }
 
-/// Run one test to completion and measure it. Output goes to `log`.
-fn execute(binary: &TestBinary, test: &TestCase, log: PathBuf) -> Result<Outcome> {
-    let out = File::create(&log)?;
+/// Start one test in a process group of its own. Output goes to `log`.
+fn start(binary: &TestBinary, test: &TestCase, log: &Path) -> Result<libc::pid_t> {
+    let out = File::create(log)?;
     let mut cmd = discover::command(binary);
     cmd.args(["--exact", &test.name, "--nocapture"]).stdout(out.try_clone()?).stderr(out);
     if test.ignored {
         cmd.arg("--ignored");
     }
-    let started = Instant::now();
+    // Its own group, so that stopping the test also stops what it started.
+    cmd.process_group(0);
     let child = cmd.spawn().with_context(|| format!("starting {}", binary.path.display()))?;
+    Ok(child.id() as libc::pid_t)
+}
 
-    // wait4 instead of Child::wait, because it also returns the resource usage.
-    let mut status = 0;
-    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+/// Call `wait` until it is not interrupted by a signal.
+fn uninterrupted(what: &str, mut wait: impl FnMut() -> libc::c_int) -> Result<()> {
     loop {
-        let result = unsafe { libc::wait4(child.id() as libc::pid_t, &mut status, 0, &mut usage) };
-        if result >= 0 {
-            break;
+        if wait() >= 0 {
+            return Ok(());
         }
         let error = std::io::Error::last_os_error();
         if error.kind() != std::io::ErrorKind::Interrupted {
-            return Err(error).context("wait4");
+            return Err(error).context(what.to_string());
         }
     }
+}
+
+/// Wait for a test started at `since` to finish, and measure it.
+fn wait(pid: libc::pid_t, reap: &Mutex<Reap>, since: Instant, log: PathBuf) -> Result<Outcome> {
+    // First wait without reaping. Until it is reaped the pid can't be reused,
+    // so no signal meant for the test can reach another process.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    uninterrupted("waitid", || unsafe {
+        libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT)
+    })?;
+    let wall = since.elapsed();
+
+    let mut reap = reap.lock().unwrap();
+    if reap.signalled {
+        // Children of a stopped test must not outlive it.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    // wait4 instead of Child::wait, because it also returns the resource usage.
+    let mut status = 0;
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    uninterrupted("wait4", || unsafe { libc::wait4(pid, &mut status, 0, &mut usage) })?;
+    reap.reaped = true;
+
     let micros = |t: libc::timeval| t.tv_sec as u64 * 1_000_000 + t.tv_usec as u64;
     Ok(Outcome {
         passed: libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
-        wall: started.elapsed(),
+        wall,
         cpu: Duration::from_micros(micros(usage.ru_utime) + micros(usage.ru_stime)),
         max_rss_kb: usage.ru_maxrss as u64,
         log,
@@ -192,6 +289,7 @@ fn run(args: &RunArgs) -> Result<bool> {
     };
     let fallback = Estimate {
         wall: typical(|e| e.wall).unwrap_or(0.0),
+        max_wall: 0.0,
         cpu: 1.0,
         mem_kb: match typical(|e| e.mem_kb as f64) {
             Some(kb) => kb as u64,
@@ -217,6 +315,15 @@ fn run(args: &RunArgs) -> Result<bool> {
             );
         }
     }
+
+    let timeouts: Vec<Duration> = known
+        .iter()
+        .map(|estimate| match (args.timeout, estimate) {
+            (Some(seconds), _) => Duration::from_secs_f64(seconds),
+            (None, Some(estimate)) => Duration::from_secs_f64(estimate.max_wall * TIMEOUT_FACTOR).max(MIN_TIMEOUT),
+            (None, None) => DEFAULT_TIMEOUT,
+        })
+        .collect();
 
     // Tests without history first, then longest first.
     let mut queue: Vec<usize> = (0..tests.len()).collect();
@@ -245,8 +352,8 @@ fn run(args: &RunArgs) -> Result<bool> {
     let (sender, receiver) = mpsc::channel();
     let started = Instant::now();
     let mut used = Used::default();
-    let mut running: Vec<(usize, Instant, usize)> = Vec::new();
-    let mut failures: Vec<(usize, String)> = Vec::new();
+    let mut running: Vec<Running> = Vec::new();
+    let mut failures: Vec<(usize, String, String)> = Vec::new();
     let (mut done, mut peak_concurrency, mut total_cpu) = (0, 0, Duration::ZERO);
     let mut eta = predicted;
     let mut eta_at = Instant::now();
@@ -256,20 +363,50 @@ fn run(args: &RunArgs) -> Result<bool> {
             while let Some(position) = sched::pick(&queue, &needs, &used, &budget) {
                 let index = queue.remove(position);
                 used.add(&needs[index]);
-                running.push((index, Instant::now(), used.count));
                 peak_concurrency = peak_concurrency.max(used.count);
-                let (sender, binary, test) = (sender.clone(), &binaries[tests[index].binary], &tests[index]);
                 let log = log_dir.join(format!("{index}.log"));
-                scope.spawn(move || sender.send((index, execute(binary, test, log))));
+                let since = Instant::now();
+                let pid = start(&binaries[tests[index].binary], &tests[index], &log)?;
+                let reap = Arc::new(Mutex::new(Reap::default()));
+                running.push(Running {
+                    test: index,
+                    since,
+                    concurrent: used.count,
+                    pid,
+                    reap: reap.clone(),
+                    stage: Stage::Running,
+                    deadline: since + timeouts[index],
+                    timed_out: false,
+                });
+                let sender = sender.clone();
+                scope.spawn(move || sender.send((index, wait(pid, &reap, since, log))));
             }
             if running.is_empty() {
                 return Ok(());
             }
 
-            let (index, outcome) = receiver.recv()?;
-            let outcome = outcome?;
-            let position = running.iter().position(|run| run.0 == index).unwrap();
-            let (_, _, concurrent) = running.swap_remove(position);
+            // Wait for a test to finish, or for the next one to run out of time.
+            let next_deadline = running.iter().filter(|run| run.stage != Stage::Killed).map(|run| run.deadline).min();
+            let received = match next_deadline {
+                Some(deadline) => receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+                None => receiver.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+            };
+            let (index, outcome) = match received {
+                Ok(message) => message,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let now = Instant::now();
+                    for run in running.iter_mut().filter(|run| run.deadline <= now) {
+                        run.timed_out = true;
+                        run.stop();
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let mut outcome = outcome?;
+            let position = running.iter().position(|run| run.test == index).unwrap();
+            let Running { concurrent, timed_out, .. } = running.swap_remove(position);
+            outcome.passed &= !timed_out;
             used.remove(&needs[index]);
             done += 1;
             total_cpu += outcome.cpu;
@@ -288,7 +425,7 @@ fn run(args: &RunArgs) -> Result<bool> {
             if have_eta && (eta_at.elapsed() > Duration::from_millis(500) || queue.is_empty()) {
                 let in_flight: Vec<(f64, Estimate)> = running
                     .iter()
-                    .map(|&(test, since, _)| ((needs[test].wall - since.elapsed().as_secs_f64()).max(0.0), needs[test]))
+                    .map(|run| ((needs[run.test].wall - run.since.elapsed().as_secs_f64()).max(0.0), needs[run.test]))
                     .collect();
                 eta = Some(sched::simulate(&queue, &needs, &in_flight, &budget));
                 eta_at = Instant::now();
@@ -296,7 +433,13 @@ fn run(args: &RunArgs) -> Result<bool> {
             let remaining = eta.map(|eta| (eta - eta_at.elapsed().as_secs_f64()).max(0.0));
             eprintln!(
                 "{} [{:>7.3}s] {:>4.1} cpu {:>6} MiB  {:>width$}/{}{}  {}",
-                if outcome.passed { "PASS" } else { "FAIL" },
+                if outcome.passed {
+                    "PASS"
+                } else if timed_out {
+                    "TIME"
+                } else {
+                    "FAIL"
+                },
                 outcome.wall.as_secs_f64(),
                 outcome.cpu.as_secs_f64() / outcome.wall.as_secs_f64().max(1e-6),
                 outcome.max_rss_kb / 1024,
@@ -307,14 +450,19 @@ fn run(args: &RunArgs) -> Result<bool> {
                 width = tests.len().to_string().len(),
             );
             if !outcome.passed {
-                failures.push((index, read_log(&outcome.log)));
+                let what = if timed_out {
+                    format!("TIMEOUT after {}", seconds(timeouts[index].as_secs_f64()))
+                } else {
+                    "FAIL".into()
+                };
+                failures.push((index, what, read_log(&outcome.log)));
             }
         }
     })?;
     let _ = std::fs::remove_dir_all(&log_dir);
 
-    for (index, output) in &failures {
-        eprintln!("\n--- FAIL: {} ---\n{}", label(&tests[*index]), output.trim_end());
+    for (index, what, output) in &failures {
+        eprintln!("\n--- {what}: {} ---\n{}", label(&tests[*index]), output.trim_end());
     }
     let elapsed = started.elapsed().as_secs_f64();
     eprintln!(

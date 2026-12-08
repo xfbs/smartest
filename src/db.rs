@@ -28,6 +28,8 @@ pub struct Record<'a> {
 pub struct Estimate {
     /// Wall-clock seconds.
     pub wall: f64,
+    /// The longest of the runs the estimate is based on, for the timeout.
+    pub max_wall: f64,
     /// Cores kept busy on average: CPU time / wall time.
     pub cpu: f64,
     pub mem_kb: u64,
@@ -120,7 +122,12 @@ impl Db {
                 // nothing is in its way. A median would drift down run after run.
                 let cpu = runs.iter().map(|r| r.1 / r.0.max(1e-6)).fold(0.0, f64::max);
                 let peak = runs.iter().map(|r| r.2).max().unwrap_or(0);
-                let estimate = Estimate { wall, cpu: cpu.max(MIN_CPU), mem_kb: (peak as f64 * MEMORY_MARGIN) as u64 };
+                let estimate = Estimate {
+                    wall,
+                    max_wall: runs.iter().map(|r| r.0).fold(0.0, f64::max),
+                    cpu: cpu.max(MIN_CPU),
+                    mem_kb: (peak as f64 * MEMORY_MARGIN) as u64,
+                };
                 (key, estimate)
             })
             .collect())
