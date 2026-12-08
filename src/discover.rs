@@ -143,11 +143,8 @@ pub fn build(opts: &CargoOpts) -> Result<Vec<TestBinary>> {
         bail!("build failed");
     }
 
-    let mut messages: Vec<Value> = output
-        .stdout
-        .split(|&b| b == b'\n')
-        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-        .collect();
+    let mut messages: Vec<Value> =
+        output.stdout.split(|&b| b == b'\n').filter_map(|line| serde_json::from_slice::<Value>(line).ok()).collect();
 
     // Cargo puts these on the library search path when it runs a test:
     // directories that build scripts link from (inside the target directory

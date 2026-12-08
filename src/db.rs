@@ -39,9 +39,9 @@ pub fn default_path() -> PathBuf {
     if let Some(path) = std::env::var_os("SMARTEST_DB") {
         return path.into();
     }
-    let state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state")
-    });
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state"));
     state.join("smartest/history.db")
 }
 
@@ -78,7 +78,16 @@ impl Db {
         self.0.execute(
             "INSERT INTO runs (binary, test, profile, passed, wall_us, cpu_us, max_rss_kb, concurrent)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![r.binary, r.test, r.profile, r.passed, r.wall_us as i64, r.cpu_us as i64, r.max_rss_kb as i64, r.concurrent as i64],
+            params![
+                r.binary,
+                r.test,
+                r.profile,
+                r.passed,
+                r.wall_us as i64,
+                r.cpu_us as i64,
+                r.max_rss_kb as i64,
+                r.concurrent as i64
+            ],
         )?;
         Ok(())
     }
@@ -111,11 +120,7 @@ impl Db {
                 // nothing is in its way. A median would drift down run after run.
                 let cpu = runs.iter().map(|r| r.1 / r.0.max(1e-6)).fold(0.0, f64::max);
                 let peak = runs.iter().map(|r| r.2).max().unwrap_or(0);
-                let estimate = Estimate {
-                    wall,
-                    cpu: cpu.max(MIN_CPU),
-                    mem_kb: (peak as f64 * MEMORY_MARGIN) as u64,
-                };
+                let estimate = Estimate { wall, cpu: cpu.max(MIN_CPU), mem_kb: (peak as f64 * MEMORY_MARGIN) as u64 };
                 (key, estimate)
             })
             .collect())

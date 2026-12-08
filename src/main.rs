@@ -146,11 +146,8 @@ fn seconds(duration: f64) -> String {
 }
 
 fn run(args: &RunArgs) -> Result<bool> {
-    let opts = CargoOpts {
-        manifest_path: args.manifest_path.as_ref(),
-        packages: &args.packages,
-        release: args.release,
-    };
+    let opts =
+        CargoOpts { manifest_path: args.manifest_path.as_ref(), packages: &args.packages, release: args.release };
     let profile = if args.release { "release" } else { "dev" };
     let binaries = discover::build(&opts)?;
     let mut tests = discover::list(&binaries);
@@ -172,10 +169,8 @@ fn run(args: &RunArgs) -> Result<bool> {
 
     let db = Db::open()?;
     let history = if args.naive { Default::default() } else { db.estimates(profile)? };
-    let known: Vec<Option<Estimate>> = tests
-        .iter()
-        .map(|test| history.get(&(binaries[test.binary].id.clone(), test.name.clone())).copied())
-        .collect();
+    let known: Vec<Option<Estimate>> =
+        tests.iter().map(|test| history.get(&(binaries[test.binary].id.clone(), test.name.clone())).copied()).collect();
     let unknown = known.iter().filter(|estimate| estimate.is_none()).count();
 
     let cores = std::thread::available_parallelism()?.get() as f64;
