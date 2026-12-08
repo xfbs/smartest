@@ -28,6 +28,8 @@ pub enum Status {
     Pass,
     Fail,
     Timeout,
+    /// Failed or timed out, and will run again.
+    Retry,
     /// Passed, but only after failing first.
     Flaky,
     /// Stopped because the run was interrupted.
@@ -51,7 +53,10 @@ pub struct Progress {
     pub done: usize,
     pub total: usize,
     pub running: usize,
+    /// Tests that failed for good.
     pub failed: usize,
+    /// Tests that failed and are waiting for, or running, another attempt.
+    pub retrying: usize,
     /// Seconds left.
     pub eta: Option<f64>,
 }
@@ -114,6 +119,7 @@ impl Ui {
             Status::Pass => ("PASS", GREEN),
             Status::Fail => ("FAIL", RED),
             Status::Timeout => ("TIME", RED),
+            Status::Retry => ("RETRY", YELLOW),
             Status::Flaky => ("FLAKY", YELLOW),
             Status::Abort => ("ABORT", MAGENTA),
         };
@@ -158,6 +164,9 @@ impl Ui {
             ));
         }
         parts.push((format!("  {} running", progress.running), CYAN));
+        if progress.retrying > 0 {
+            parts.push((format!("  {} retrying", progress.retrying), PLAIN_YELLOW));
+        }
         if progress.failed > 0 {
             parts.push((format!("  {} failed", progress.failed), RED));
         }

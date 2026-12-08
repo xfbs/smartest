@@ -534,7 +534,8 @@ fn run(args: &RunArgs) -> Result<u8> {
                 done,
                 total: tests.len(),
                 running: running.len(),
-                failed: failures.len() + retry.len() + awaiting.len(),
+                failed: failures.len(),
+                retrying: retry.len() + awaiting.len(),
                 eta: eta.map(|eta| (eta - eta_at.elapsed().as_secs_f64()).max(0.0)),
             });
 
@@ -615,10 +616,17 @@ fn run(args: &RunArgs) -> Result<u8> {
                 eta = Some(sched::simulate(&queue, &needs, &in_flight, &budget));
                 eta_at = Instant::now();
             }
+            // A failure only counts once the test has no attempts left.
+            let again = !outcome.passed
+                && interrupts == 0
+                && args.retries > 0
+                && attempts[index] < 2 + args.retries;
             ui.test(&line(if outcome.passed && attempts[index] > 1 {
                 Status::Flaky
             } else if outcome.passed {
                 Status::Pass
+            } else if again {
+                Status::Retry
             } else if timed_out {
                 Status::Timeout
             } else {
@@ -631,7 +639,7 @@ fn run(args: &RunArgs) -> Result<u8> {
                     "FAIL".into()
                 };
                 let failure = (index, what, read_log(&outcome.log));
-                if args.retries == 0 || interrupts > 0 {
+                if !again {
                     failures.push(failure);
                 } else if attempts[index] == 1 {
                     // Again right away, but with at least a full core to itself:
@@ -639,10 +647,8 @@ fn run(args: &RunArgs) -> Result<u8> {
                     needs[index].cpu = needs[index].cpu.max(1.0).min(budget.cpu);
                     queue.insert(0, index);
                     awaiting.push(failure);
-                } else if attempts[index] < 2 + args.retries {
-                    retry.push(failure);
                 } else {
-                    failures.push(failure);
+                    retry.push(failure);
                 }
             } else if attempts[index] > 1 {
                 flaky.push((index, attempts[index]));
