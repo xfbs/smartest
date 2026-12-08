@@ -45,6 +45,12 @@ struct RunArgs {
     packages: Vec<String>,
     #[arg(long)]
     release: bool,
+    /// Run only the tests marked `#[ignore]`
+    #[arg(long)]
+    ignored: bool,
+    /// Run the tests marked `#[ignore]` as well
+    #[arg(long, conflicts_with = "ignored")]
+    include_ignored: bool,
     /// CPU budget in cores (default: all cores)
     #[arg(short, long)]
     jobs: Option<f64>,
@@ -98,10 +104,13 @@ fn mem_available_kb() -> Result<u64> {
 }
 
 /// Run one test to completion and measure it. Output goes to `log`.
-fn execute(binary: &TestBinary, test: &str, log: PathBuf) -> Result<Outcome> {
+fn execute(binary: &TestBinary, test: &TestCase, log: PathBuf) -> Result<Outcome> {
     let out = File::create(&log)?;
     let mut cmd = discover::command(binary);
-    cmd.args(["--exact", test, "--nocapture"]).stdout(out.try_clone()?).stderr(out);
+    cmd.args(["--exact", &test.name, "--nocapture"]).stdout(out.try_clone()?).stderr(out);
+    if test.ignored {
+        cmd.arg("--ignored");
+    }
     let started = Instant::now();
     let child = cmd.spawn().with_context(|| format!("starting {}", binary.path.display()))?;
 
@@ -149,8 +158,16 @@ fn run(args: &RunArgs) -> Result<bool> {
     if !args.filters.is_empty() {
         tests.retain(|test| args.filters.iter().any(|filter| label(test).contains(filter.as_str())));
     }
+    let matching = tests.len();
+    tests.retain(|test| args.include_ignored || test.ignored == args.ignored);
+    let skipped = matching - tests.len();
+    let skipped_note = match skipped {
+        0 => String::new(),
+        count if args.ignored => format!(", {count} not ignored"),
+        count => format!(", {count} ignored"),
+    };
     if tests.is_empty() {
-        bail!("no tests to run");
+        bail!("no tests to run{skipped_note}");
     }
 
     let db = Db::open()?;
@@ -246,9 +263,9 @@ fn run(args: &RunArgs) -> Result<bool> {
                 used.add(&needs[index]);
                 running.push((index, Instant::now(), used.count));
                 peak_concurrency = peak_concurrency.max(used.count);
-                let (sender, binary, name) = (sender.clone(), &binaries[tests[index].binary], &tests[index].name);
+                let (sender, binary, test) = (sender.clone(), &binaries[tests[index].binary], &tests[index]);
                 let log = log_dir.join(format!("{index}.log"));
-                scope.spawn(move || sender.send((index, execute(binary, name, log))));
+                scope.spawn(move || sender.send((index, execute(binary, test, log))));
             }
             if running.is_empty() {
                 return Ok(());
@@ -306,7 +323,7 @@ fn run(args: &RunArgs) -> Result<bool> {
     }
     let elapsed = started.elapsed().as_secs_f64();
     eprintln!(
-        "\n{} passed, {} failed in {}{}; {} of CPU time, up to {} tests at once",
+        "\n{} passed, {} failed{skipped_note} in {}{}; {} of CPU time, up to {} tests at once",
         tests.len() - failures.len(),
         failures.len(),
         seconds(elapsed),

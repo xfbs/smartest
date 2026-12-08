@@ -20,6 +20,8 @@ pub struct TestBinary {
 pub struct TestCase {
     pub binary: usize,
     pub name: String,
+    /// Marked `#[ignore]`: only runs when asked for.
+    pub ignored: bool,
 }
 
 pub struct CargoOpts<'a> {
@@ -173,16 +175,18 @@ fn list_one(binary: &TestBinary, ignored: bool) -> Result<Vec<String>> {
         .collect())
 }
 
-/// List the tests that would run by default (not `#[ignore]`d) in every binary.
+/// List the tests in every binary, `#[ignore]`d ones included.
 pub fn list(binaries: &[TestBinary]) -> Vec<TestCase> {
     let mut tests = Vec::new();
     for (index, binary) in binaries.iter().enumerate() {
         let listed = list_one(binary, false).and_then(|all| {
             let ignored: HashSet<String> = list_one(binary, true)?.into_iter().collect();
-            Ok(all.into_iter().filter(|name| !ignored.contains(name)).collect::<Vec<_>>())
+            Ok(all.into_iter().map(|name| (ignored.contains(&name), name)).collect::<Vec<_>>())
         });
         match listed {
-            Ok(names) => tests.extend(names.into_iter().map(|name| TestCase { binary: index, name })),
+            Ok(names) => {
+                tests.extend(names.into_iter().map(|(ignored, name)| TestCase { binary: index, name, ignored }))
+            }
             Err(error) => eprintln!("warning: skipping {error:#}"),
         }
     }

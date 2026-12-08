@@ -6,3 +6,7 @@ fn run_id_is_set() {
         assert_eq!(std::env::var("SMARTEST_RUN_ID").unwrap(), id);
     }
 }
+
+#[test]
+#[ignore]
+fn ignored_runs_only_on_request() {}
