@@ -1,6 +1,7 @@
 mod db;
 mod discover;
 mod sched;
+mod ui;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -14,6 +15,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
+use ui::{Progress, Status, TestLine, Ui};
 
 /// Memory assumed for a test without history when no other test has history either.
 const DEFAULT_MEM_KB: u64 = 100 * 1024;
@@ -107,6 +109,9 @@ struct RunArgs {
     /// This is what a conventional runner does; use it as a baseline.
     #[arg(long, conflicts_with = "serial")]
     naive: bool,
+    /// Show the CPU and memory use of each test
+    #[arg(short, long)]
+    verbose: bool,
     /// Stop a test after this many seconds (default: 10 times its longest
     /// recent run and at least 60 s; 300 s for a test without history)
     #[arg(long, value_name = "SECONDS")]
@@ -424,6 +429,15 @@ fn run(args: &RunArgs) -> Result<u8> {
     let mut eta_at = Instant::now();
     // How far the run has stopped already (see `INTERRUPTS`), and the tests given up because of it.
     let (mut interrupts, mut not_run) = (0, 0);
+    // Progress is measured in expected test time, so that a long test counts
+    // for more than a short one. Without any history, every test counts the same.
+    let mut weights: Vec<f64> = needs.iter().map(|need| need.wall).collect();
+    if weights.iter().sum::<f64>() <= 0.0 {
+        weights.fill(1.0);
+    }
+    let total_weight: f64 = weights.iter().sum();
+    let mut done_weight = 0.0;
+    let mut ui = Ui::new(args.verbose);
 
     catch_interrupts();
     std::thread::scope(|scope| -> Result<()> {
@@ -446,7 +460,10 @@ fn run(args: &RunArgs) -> Result<u8> {
                         2 => ("Stopping", "; interrupt again to kill them"),
                         _ => ("Killing", ""),
                     };
-                    eprintln!("\nInterrupted. {now} {} running tests{next}.", running.len());
+                    ui.line(&format!(
+                        "\nInterrupted. {now} {} running tests{next}.",
+                        running.len()
+                    ));
                 }
                 for run in running.iter_mut().filter(|run| level >= 2 && run.stage != Stage::Killed)
                 {
@@ -489,10 +506,10 @@ fn run(args: &RunArgs) -> Result<u8> {
                     return Ok(());
                 }
                 if !alone && retry.len() > ALONE_LIMIT {
-                    eprintln!(
+                    ui.line(&format!(
                         "\n{} tests failed twice; not running that many again one at a time",
                         retry.len()
-                    );
+                    ));
                     failures.append(&mut retry);
                     return Ok(());
                 }
@@ -502,9 +519,26 @@ fn run(args: &RunArgs) -> Result<u8> {
                 budget.max_concurrent = 1;
                 queue = retry.iter().map(|failure: &(usize, String, String)| failure.0).collect();
                 awaiting = std::mem::take(&mut retry);
-                eprintln!("\nRunning {} failed tests again, one at a time", queue.len());
+                ui.line(&format!("\nRunning {} failed tests again, one at a time", queue.len()));
                 continue;
             }
+
+            // A running test counts for the part of its expected time that has passed.
+            let in_progress: f64 = running
+                .iter()
+                .filter(|run| attempts[run.test] == 1)
+                .map(|run| run.since.elapsed().as_secs_f64().min(needs[run.test].wall))
+                .sum();
+            ui.status(&Progress {
+                fraction: (done_weight + in_progress) / total_weight,
+                done,
+                total: tests.len(),
+                running: running.len(),
+                failed: failures.len() + retry.len() + awaiting.len(),
+                cpu: used.cpu,
+                cpu_budget: budget.cpu,
+                eta: eta.map(|eta| (eta - eta_at.elapsed().as_secs_f64()).max(0.0)),
+            });
 
             // Wait for a test to finish, for the next one to run out of time, or for Ctrl-C.
             let next_deadline = running
@@ -534,7 +568,16 @@ fn run(args: &RunArgs) -> Result<u8> {
             let Running { concurrent, timed_out, interrupted, .. } = running.swap_remove(position);
             outcome.passed &= !timed_out;
             used.remove(&needs[index]);
+            let line = |status| TestLine {
+                status,
+                binary: &binaries[tests[index].binary].id,
+                name: &tests[index].name,
+                wall: outcome.wall,
+                cpu: outcome.cpu,
+                max_rss_kb: outcome.max_rss_kb,
+            };
             if interrupted {
+                ui.test(&line(Status::Abort));
                 // The test was stopped, so its result and measurements mean nothing.
                 match awaiting.iter().position(|failure| failure.0 == index) {
                     Some(position) => failures.push(awaiting.swap_remove(position)),
@@ -543,7 +586,10 @@ fn run(args: &RunArgs) -> Result<u8> {
                 continue;
             }
             awaiting.retain(|failure| failure.0 != index);
-            done += usize::from(attempts[index] == 1);
+            if attempts[index] == 1 {
+                done += 1;
+                done_weight += weights[index];
+            }
             total_cpu += outcome.cpu;
             db.record(&Record {
                 binary: &binaries[tests[index].binary].id,
@@ -571,27 +617,15 @@ fn run(args: &RunArgs) -> Result<u8> {
                 eta = Some(sched::simulate(&queue, &needs, &in_flight, &budget));
                 eta_at = Instant::now();
             }
-            let remaining = eta.map(|eta| (eta - eta_at.elapsed().as_secs_f64()).max(0.0));
-            eprintln!(
-                "{} [{:>7.3}s] {:>4.1} cpu {:>6} MiB  {:>width$}/{}{}  {}",
-                if outcome.passed && attempts[index] > 1 {
-                    "FLKY"
-                } else if outcome.passed {
-                    "PASS"
-                } else if timed_out {
-                    "TIME"
-                } else {
-                    "FAIL"
-                },
-                outcome.wall.as_secs_f64(),
-                outcome.cpu.as_secs_f64() / outcome.wall.as_secs_f64().max(1e-6),
-                outcome.max_rss_kb / 1024,
-                done,
-                tests.len(),
-                remaining.map(|left| format!("  eta {:>6}", seconds(left))).unwrap_or_default(),
-                label(&tests[index]),
-                width = tests.len().to_string().len(),
-            );
+            ui.test(&line(if outcome.passed && attempts[index] > 1 {
+                Status::Flaky
+            } else if outcome.passed {
+                Status::Pass
+            } else if timed_out {
+                Status::Timeout
+            } else {
+                Status::Fail
+            }));
             if !outcome.passed {
                 let what = if timed_out {
                     format!("TIMEOUT after {}", seconds(timeouts[index].as_secs_f64()))
@@ -617,26 +651,34 @@ fn run(args: &RunArgs) -> Result<u8> {
             }
         }
     })?;
+    ui.clear();
     let _ = std::fs::remove_dir_all(&log_dir);
 
     for (index, what, output) in &failures {
-        eprintln!("\n--- {what}: {} ---\n{}", label(&tests[*index]), output.trim_end());
+        let header = format!("--- {what}: {} ---", label(&tests[*index]));
+        eprintln!("\n{}\n{}", ui.paint(ui::RED, &header), output.trim_end());
     }
     if !flaky.is_empty() {
         eprintln!();
     }
     for (index, attempt) in &flaky {
         let how = if *attempt > 2 { ", alone" } else { "" };
-        eprintln!("FLAKY: {} (passed on attempt {attempt}{how})", label(&tests[*index]));
+        eprintln!(
+            "{} {} (passed on attempt {attempt}{how})",
+            ui.paint(ui::YELLOW, "FLAKY:"),
+            label(&tests[*index])
+        );
     }
     let elapsed = started.elapsed().as_secs_f64();
     let interrupted = interrupts > 0;
+    let passed = format!("{} passed", done - failures.len());
+    let failed = format!("{} failed", failures.len());
     eprintln!(
-        "\n{}{} passed{}, {} failed{}{skipped_note} in {}{}; {} of CPU time, up to {} tests at once",
+        "\n{}{}{}, {}{}{skipped_note} in {}{}; {} of CPU time, up to {} tests at once",
         if interrupted { "Interrupted: " } else { "" },
-        done - failures.len(),
+        if failures.is_empty() && !interrupted { ui.paint(ui::GREEN, &passed) } else { passed },
         if flaky.is_empty() { String::new() } else { format!(" ({} flaky)", flaky.len()) },
-        failures.len(),
+        if failures.is_empty() { failed } else { ui.paint(ui::RED, &failed) },
         if interrupted { format!(", {not_run} not run") } else { String::new() },
         seconds(elapsed),
         predicted
