@@ -218,7 +218,7 @@ smartest 1.5 s (estimated 1.5 s), nextest 1.9 s; 22.4 s of CPU time, up to 18 te
 3. **Make it a usable runner**: a progress bar, `cargo smartest stats`. Done:
    - Timeouts: 10 times the longest of the last five passing runs, at least 60 s; 300 s without history; `--timeout` overrides. SIGTERM to the test's process group, SIGKILL after 5 s.
    - Ctrl-C: the first starts no more tests and waits for the running ones, the second stops them (SIGTERM), the third kills them. SIGTERM and SIGHUP skip the waiting. The summary is always printed. Exit code 130.
-   - Retries: a failed test runs again alone after all others (`--retries`, default 1). A test that then passes is flaky and does not fail the run. The history records the attempt number.
+   - Retries: a failed test runs again right away with a weight of at least one core. If it fails again, it runs alone after all others (`--retries`, default 1; 0 turns both off). A test that passes in the end is flaky and does not fail the run. With more than 10 tests failing twice, they are taken as broken and the alone stage is skipped. The history records the attempt number: passing on attempt 2 is random flakiness, passing only on attempt 3 is sensitivity to load.
    - The environment cargo sets for tests: `CARGO_PKG_*`, `CARGO_MANIFEST_*`, `CARGO_BIN_EXE_<name>`, the library search path.
    - Ignored tests: counted in the summary, `--ignored`, `--include-ignored`.
 4. **Change detection**: `--changed-since`, `--dirty`, `--staged`. Independent of scheduling, so it can come first if it turns out to be the more useful feature.

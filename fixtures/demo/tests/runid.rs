@@ -11,17 +11,28 @@ fn run_id_is_set() {
 #[ignore]
 fn ignored_runs_only_on_request() {}
 
-/// Fails the first time it runs in a smartest invocation, and passes after
-/// that. Run with `--ignored flaky`.
+/// Fails `failures` times in one smartest invocation, then passes.
+fn fail_first(name: &str, failures: usize) {
+    let Ok(id) = std::env::var("SMARTEST_RUN_ID") else { return };
+    let marker = std::env::temp_dir().join(format!("smartest-{name}-{id}"));
+    let seen = std::fs::read_to_string(&marker).unwrap_or_default().len();
+    if seen < failures {
+        std::fs::write(&marker, "x".repeat(seen + 1)).unwrap();
+        panic!("attempt {}", seen + 1);
+    }
+    let _ = std::fs::remove_file(marker);
+}
+
+// Run these with `--ignored flaky`.
+
 #[test]
 #[ignore]
 fn flaky_passes_on_the_second_attempt() {
-    let Ok(id) = std::env::var("SMARTEST_RUN_ID") else { return };
-    let marker = std::env::temp_dir().join(format!("smartest-flaky-{id}"));
-    if marker.exists() {
-        std::fs::remove_file(marker).unwrap();
-    } else {
-        std::fs::write(marker, "").unwrap();
-        panic!("first attempt");
-    }
+    fail_first("second", 1);
+}
+
+#[test]
+#[ignore]
+fn flaky_passes_on_the_third_attempt() {
+    fail_first("third", 2);
 }

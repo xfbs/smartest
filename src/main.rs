@@ -28,6 +28,9 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 /// Time a test gets to exit after SIGTERM, before SIGKILL.
 const GRACE: Duration = Duration::from_secs(5);
 /// How often to look for Ctrl-C while waiting for tests.
+/// With more tests than this still failing after their second attempt, they
+/// are taken as broken, not flaky, and don't run again one at a time.
+const ALONE_LIMIT: usize = 10;
 const POLL: Duration = Duration::from_millis(100);
 /// Exit codes: tests failed, and stopped by a signal (128 + SIGINT, as shells do).
 const EXIT_FAILED: u8 = 100;
@@ -108,8 +111,10 @@ struct RunArgs {
     /// recent run and at least 60 s; 300 s for a test without history)
     #[arg(long, value_name = "SECONDS")]
     timeout: Option<f64>,
-    /// How often to run a failed test again, alone, after all others are done.
-    /// A test that then passes is reported as flaky and does not fail the run.
+    /// A failed test runs again right away, with a full core to itself. If it
+    /// fails again, it runs alone after all others, up to this many times.
+    /// 0 turns both off. A test that passes in the end is reported as flaky
+    /// and does not fail the run.
     #[arg(long, default_value_t = 1, value_name = "COUNT")]
     retries: usize,
 }
@@ -341,7 +346,7 @@ fn run(args: &RunArgs) -> Result<u8> {
             None => DEFAULT_MEM_KB,
         },
     };
-    let needs: Vec<Estimate> = known
+    let mut needs: Vec<Estimate> = known
         .iter()
         .map(|estimate| {
             let mut need = estimate.unwrap_or(fallback);
@@ -404,12 +409,16 @@ fn run(args: &RunArgs) -> Result<u8> {
     let mut used = Used::default();
     let mut running: Vec<Running> = Vec::new();
     // A failure is the test, what happened, and its output. `failures` are
-    // final, `retry` will run again in the next round, and `awaiting` are the
-    // failures of the last round whose tests are running again in this one.
+    // final, `retry` will run again alone once everything else is done, and
+    // `awaiting` are the last failures of tests that are queued or running again.
     let mut failures: Vec<(usize, String, String)> = Vec::new();
     let (mut retry, mut awaiting) = (Vec::new(), Vec::new());
+    // Flaky tests, with the attempt that passed.
     let mut flaky: Vec<(usize, usize)> = Vec::new();
-    let mut round = 1;
+    // How often each test was started.
+    let mut attempts = vec![0; tests.len()];
+    // The last stage: failed tests run again, one at a time.
+    let mut alone = false;
     let (mut done, mut peak_concurrency, mut total_cpu) = (0, 0, Duration::ZERO);
     let mut eta = predicted;
     let mut eta_at = Instant::now();
@@ -423,7 +432,7 @@ fn run(args: &RunArgs) -> Result<u8> {
             if level > interrupts {
                 if interrupts == 0 {
                     // Nothing new starts. Tests that were waiting for another attempt stay failed.
-                    not_run = if round == 1 { queue.len() } else { 0 };
+                    not_run = queue.iter().filter(|&&test| attempts[test] == 0).count();
                     let (queued, started) = awaiting
                         .drain(..)
                         .partition(|failure: &(usize, String, String)| queue.contains(&failure.0));
@@ -458,6 +467,7 @@ fn run(args: &RunArgs) -> Result<u8> {
                 peak_concurrency = peak_concurrency.max(used.count);
                 let log = log_dir.join(format!("{index}.log"));
                 let since = Instant::now();
+                attempts[index] += 1;
                 let pid = start(&binaries[tests[index].binary], &tests[index], &log)?;
                 let reap = Arc::new(Mutex::new(Reap::default()));
                 running.push(Running {
@@ -478,9 +488,17 @@ fn run(args: &RunArgs) -> Result<u8> {
                 if retry.is_empty() {
                     return Ok(());
                 }
-                // Next round: what failed runs again, one test at a time, so
-                // that nothing else on the machine is in its way.
-                round += 1;
+                if !alone && retry.len() > ALONE_LIMIT {
+                    eprintln!(
+                        "\n{} tests failed twice; not running that many again one at a time",
+                        retry.len()
+                    );
+                    failures.append(&mut retry);
+                    return Ok(());
+                }
+                // What failed twice runs again, one test at a time, so that
+                // nothing else on the machine is in its way.
+                alone = true;
                 budget.max_concurrent = 1;
                 queue = retry.iter().map(|failure: &(usize, String, String)| failure.0).collect();
                 awaiting = std::mem::take(&mut retry);
@@ -525,7 +543,7 @@ fn run(args: &RunArgs) -> Result<u8> {
                 continue;
             }
             awaiting.retain(|failure| failure.0 != index);
-            done += usize::from(round == 1);
+            done += usize::from(attempts[index] == 1);
             total_cpu += outcome.cpu;
             db.record(&Record {
                 binary: &binaries[tests[index].binary].id,
@@ -536,7 +554,7 @@ fn run(args: &RunArgs) -> Result<u8> {
                 cpu_us: outcome.cpu.as_micros() as u64,
                 max_rss_kb: outcome.max_rss_kb,
                 concurrent,
-                attempt: round,
+                attempt: attempts[index],
             })?;
 
             // Simulating is quadratic in the worst case, so don't do it for every test.
@@ -556,7 +574,7 @@ fn run(args: &RunArgs) -> Result<u8> {
             let remaining = eta.map(|eta| (eta - eta_at.elapsed().as_secs_f64()).max(0.0));
             eprintln!(
                 "{} [{:>7.3}s] {:>4.1} cpu {:>6} MiB  {:>width$}/{}{}  {}",
-                if outcome.passed && round > 1 {
+                if outcome.passed && attempts[index] > 1 {
                     "FLKY"
                 } else if outcome.passed {
                     "PASS"
@@ -581,13 +599,21 @@ fn run(args: &RunArgs) -> Result<u8> {
                     "FAIL".into()
                 };
                 let failure = (index, what, read_log(&outcome.log));
-                if round <= args.retries && interrupts == 0 {
-                    retry.push(failure)
+                if args.retries == 0 || interrupts > 0 {
+                    failures.push(failure);
+                } else if attempts[index] == 1 {
+                    // Again right away, but with at least a full core to itself:
+                    // more room than it had when it failed.
+                    needs[index].cpu = needs[index].cpu.max(1.0).min(budget.cpu);
+                    queue.insert(0, index);
+                    awaiting.push(failure);
+                } else if attempts[index] < 2 + args.retries {
+                    retry.push(failure);
                 } else {
-                    failures.push(failure)
+                    failures.push(failure);
                 }
-            } else if round > 1 {
-                flaky.push((index, round));
+            } else if attempts[index] > 1 {
+                flaky.push((index, attempts[index]));
             }
         }
     })?;
@@ -600,7 +626,8 @@ fn run(args: &RunArgs) -> Result<u8> {
         eprintln!();
     }
     for (index, attempt) in &flaky {
-        eprintln!("FLAKY: {} (failed, then passed on attempt {attempt})", label(&tests[*index]));
+        let how = if *attempt > 2 { ", alone" } else { "" };
+        eprintln!("FLAKY: {} (passed on attempt {attempt}{how})", label(&tests[*index]));
     }
     let elapsed = started.elapsed().as_secs_f64();
     let interrupted = interrupts > 0;
