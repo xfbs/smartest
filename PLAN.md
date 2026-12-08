@@ -215,7 +215,12 @@ smartest 1.5 s (estimated 1.5 s), nextest 1.9 s; 22.4 s of CPU time, up to 18 te
 
 1. **Try it on more real workspaces.** Done for git-lfs (no gain, CPU-bound) and tmux-rs (4 times faster, tests that wait).
 2. **Detect shared bottlenecks** from the history (wall time that grows with concurrency), and add a way to run setup once before the tests.
-3. **Make it a usable runner**: timeouts, Ctrl-C handling, a progress bar, retries, the environment cargo sets for tests (`CARGO_*`, library paths), `cargo smartest stats`.
+3. **Make it a usable runner**: a progress bar, `cargo smartest stats`. Done:
+   - Timeouts: 10 times the longest of the last five passing runs, at least 60 s; 300 s without history; `--timeout` overrides. SIGTERM to the test's process group, SIGKILL after 5 s.
+   - Ctrl-C: the first stops the running tests and prints the summary, the second kills them. Exit code 130.
+   - Retries: a failed test runs again alone after all others (`--retries`, default 1). A test that then passes is flaky and does not fail the run. The history records the attempt number.
+   - The environment cargo sets for tests: `CARGO_PKG_*`, `CARGO_MANIFEST_*`, `CARGO_BIN_EXE_<name>`, the library search path.
+   - Ignored tests: counted in the summary, `--ignored`, `--include-ignored`.
 4. **Change detection**: `--changed-since`, `--dirty`, `--staged`. Independent of scheduling, so it can come first if it turns out to be the more useful feature.
 5. **Broker**: socket and machine-wide budget, for coordination between runs and a memory limit that follows what is free now rather than what was free at launch.
 6. **Better measurements and feedback**: cgroups for child processes, PSI to back off under pressure, `--wrap valgrind`.
