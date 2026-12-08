@@ -53,6 +53,8 @@ impl Db {
         }
         let conn = Connection::open(&path).with_context(|| format!("opening {}", path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // One row is written per test; don't sync the disk for each of them.
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS runs (
@@ -104,7 +106,10 @@ impl Db {
             .into_iter()
             .map(|(key, runs)| {
                 let wall = median(runs.iter().map(|r| r.0).collect());
-                let cpu = median(runs.iter().map(|r| r.1 / r.0.max(1e-6)).collect());
+                // Waiting for a busy CPU or a shared lock lowers the ratio, so the
+                // highest one seen is the closest to what the test needs when
+                // nothing is in its way. A median would drift down run after run.
+                let cpu = runs.iter().map(|r| r.1 / r.0.max(1e-6)).fold(0.0, f64::max);
                 let peak = runs.iter().map(|r| r.2).max().unwrap_or(0);
                 let estimate = Estimate {
                     wall,

@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 pub struct TestBinary {
     /// `package` for unit tests, `package::target` for everything else.
@@ -12,6 +13,8 @@ pub struct TestBinary {
     pub path: PathBuf,
     /// Directory of the package's Cargo.toml; cargo runs tests from there.
     pub manifest_dir: PathBuf,
+    /// Extra environment for the tests: `CARGO_BIN_EXE_<name>` for integration tests.
+    pub env: Vec<(String, PathBuf)>,
 }
 
 pub struct TestCase {
@@ -78,10 +81,34 @@ pub fn build(opts: &CargoOpts) -> Result<Vec<TestBinary>> {
         bail!("build failed");
     }
 
+    let messages: Vec<Value> = output
+        .stdout
+        .split(|&b| b == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .filter(|message| message["reason"] == "compiler-artifact" && message["executable"].is_string())
+        .collect();
+
+    // Cargo gives integration tests the path of each binary of their package
+    // at compile time only (`env!`). Some crates, such as assert_cmd, look
+    // for it when the test runs, so it is set then as well, like nextest does.
+    let mut bin_env: HashMap<&str, Vec<(String, PathBuf)>> = HashMap::new();
+    for message in &messages {
+        let kinds = message["target"]["kind"].as_array().cloned().unwrap_or_default();
+        if message["profile"]["test"] == true || !kinds.iter().any(|k| k == "bin") {
+            continue;
+        }
+        let name = message["target"]["name"].as_str().unwrap_or_default();
+        let path = PathBuf::from(message["executable"].as_str().unwrap_or_default());
+        let env = bin_env.entry(message["package_id"].as_str().unwrap_or_default()).or_default();
+        env.push((format!("CARGO_BIN_EXE_{name}"), path.clone()));
+        if name.contains('-') {
+            env.push((format!("CARGO_BIN_EXE_{}", name.replace('-', "_")), path));
+        }
+    }
+
     let mut binaries = Vec::new();
-    for line in output.stdout.split(|&b| b == b'\n') {
-        let Ok(message) = serde_json::from_slice::<Value>(line) else { continue };
-        if message["reason"] != "compiler-artifact" || message["profile"]["test"] != true {
+    for message in &messages {
+        if message["profile"]["test"] != true {
             continue;
         }
         let Some(path) = message["executable"].as_str() else { continue };
@@ -94,14 +121,27 @@ pub fn build(opts: &CargoOpts) -> Result<Vec<TestBinary>> {
             .parent()
             .map(PathBuf::from)
             .unwrap_or_default();
+        let is_integration = kinds.iter().any(|k| matches!(k.as_str(), Some("test" | "bench")));
+        let env = if is_integration { bin_env.get(package_id).cloned().unwrap_or_default() } else { Vec::new() };
         binaries.push(TestBinary {
             id: if is_lib { package } else { format!("{package}::{target}") },
             path: path.into(),
             manifest_dir,
+            env,
         });
     }
     binaries.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(binaries)
+}
+
+/// A UUID that is the same for every test of this invocation.
+///
+/// Tests can use it to do setup once per run instead of once per process.
+/// It is also exported as `NEXTEST_RUN_ID`, which is the name test suites
+/// already look for.
+pub fn run_id() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| uuid::Uuid::now_v7().to_string())
 }
 
 /// A command that runs `binary` the way cargo would: from the package directory.
@@ -109,6 +149,9 @@ pub fn command(binary: &TestBinary) -> Command {
     let mut cmd = Command::new(&binary.path);
     cmd.current_dir(&binary.manifest_dir)
         .env("CARGO_MANIFEST_DIR", &binary.manifest_dir)
+        .env("SMARTEST_RUN_ID", run_id())
+        .env("NEXTEST_RUN_ID", run_id())
+        .envs(binary.env.iter().map(|(name, path)| (name, path)))
         .stdin(Stdio::null());
     cmd
 }

@@ -78,6 +78,17 @@ For a suite of CPU-bound, single-threaded unit tests there is little to gain fro
 - Tests behave very differently under valgrind (10–50× slower, more memory, effectively one thread), so history is keyed by wrapper and wrapped runs never pollute the normal estimates.
 - Cheap, since the runner already builds the command line for every test.
 
+## Sandboxing (idea, not planned yet)
+
+- Run each group of tests in one shared sandbox: smartest sets it up once and starts the group's tests inside it, so there is no per-test cost.
+- Filesystem read-only except a temp directory, the package directory and the target directory (user and mount namespace, or Landlock).
+- No network except loopback (network namespace), so local test servers still work.
+- A group can start a shared fixture, such as a database, once inside its sandbox. This is the same step as "run setup once".
+- Tests that can only read what they were given make change detection sound: nothing readable changed means the test can be skipped.
+- Per-test isolation (own ports, own `/tmp`, leaked children killed) is an option per package or test, by adding a network and PID namespace inside the group's sandbox.
+- Opt-in, Linux only, and it must degrade where unprivileged user namespaces are disabled. Start with a report-only mode that lists tests touching the network or writing outside the allowed paths.
+- cgroups are separate: a hard memory limit per test, and CPU and memory measured for the whole process tree.
+
 ## Change detection
 
 Three levels, from coarse to precise:
@@ -122,13 +133,92 @@ With `--mem-mb 2500`, the 1 GiB tests ran two at a time.
 
 The fixture is built to favour smartest, so this shows the mechanism works, not how much real projects gain.
 
+## First real project: git-lfs (1825 tests, 8 cores / 16 threads)
+
+| | Wall time | CPU time | Most tests at once |
+|---|---|---|---|
+| First run, no history (same as `--naive`) | 1m44s | 15m36s | 16 |
+| Second run, scheduled | 1m30s (estimated 59.6s) | 16m31s | 45 |
+
+All tests passed without extra environment variables. The gain is small and the estimate was 50% too low, for a reason that has little to do with scheduling:
+
+- About 875 of the tests call `cargo build -p lfstest --bins` to build helper programs "once per test process". With one process per test, that is once per test.
+- Cargo holds a lock on the target directory while it runs, so these calls happen one at a time. A build with nothing to do takes 0.1 s; eight at once take 0.67 s.
+- 875 × about 0.1 s is roughly the whole run. Both runs finished about 10 to 14 of these tests per second, no matter how many were in flight.
+- With more tests in flight, each waits longer for the lock: summed wall time rose 40% (1657 s to 2314 s) while CPU time rose 6%.
+- That helper build uses different feature flags from `cargo test --workspace`, so the two rebuild `ring`, `rustls` and others on every run. This is the 5 to 8 s that the first tests wait.
+
+What this teaches:
+
+- **A shared lock is invisible to per-test measurement.** The model treats time off the CPU as waiting that doesn't depend on other tests. Here it depends on them entirely.
+- **It can be detected.** The history records how many tests were running. A test whose wall time grows with concurrency while its CPU time stays flat is waiting on something shared. Report such tests, and stop treating their waiting as free capacity.
+- **One process per test turns once-per-process setup into once-per-test setup.** nextest has the same effect on this suite. A setup step that runs once before the tests (as nextest's setup scripts do) is the fix on the runner's side.
+- **16 "cores" here are 8 cores with two threads each.** A CPU budget in threads overstates capacity for CPU-bound tests.
+- Even without the lock, this suite is mostly CPU-bound: 936 s of CPU time on 16 threads can't finish in under about 58 s.
+
+### Second round (2068 tests, lock still in place)
+
+| | Wall time | CPU time | Most tests at once |
+|---|---|---|---|
+| First run, 463 tests without history | 1m57s (estimated 2m13s) | 22m23s | 45 |
+| Second run | 2m01s (estimated 1m21s) | 23m16s | 52 |
+
+The `ring`/`rustls` rebuild is gone (the helper build no longer inherits `CARGO_MANIFEST_DIR` and similar variables from the test process). The helper build itself still runs in every CLI test.
+
+- There are now 1266 CLI tests. At 0.1 s of lock each, that is 127 s; the runs took 117 s and 121 s. The lock alone sets the run time.
+- CLI tests finish at about 10 per second at every concurrency: 16 in flight at 1.7 s each, 28 in flight at 2.6 s each. CPU time per test stays at about 1.0 s.
+- **The CPU weight feeds on itself.** A test that waits longer has a lower CPU/wall ratio (0.56 at 16 in flight, 0.40 at 28), so the next run admits more tests, which wait longer still. Concurrency went 16, then 17 to 24, then 25 to 32 across the runs, with no gain. The estimate assumes the extra concurrency is extra throughput, so it gets worse each run.
+- Fixed: the weight is now the highest CPU/wall ratio of the last five passing runs, not the median.
+
+### Third round (helper built once per run)
+
+smartest now sets `NEXTEST_RUN_ID` (and `SMARTEST_RUN_ID`) to a UUID per invocation. git-lfs uses it to build its helper once per run.
+
+- smartest: 1m32s (estimated 1m48s), 24m20s of CPU time, up to 50 tests at once.
+- nextest: 1m37s.
+- The suite is now CPU-bound: 1460 s of CPU time on 16 threads is 91 s. Scheduling can't win here; the difference is within noise.
+
+## Second real project: tmux-rs (3393 tests)
+
+`cargo test` and `cargo nextest` take about 4 minutes; smartest takes about 1 minute.
+
+- This is the case smartest is built for. The 1663 integration tests average 3.2 s of wall time and 0.24 s of CPU time, so they mostly wait. One run is about 5300 s of test wall time but only about 300 s of CPU time.
+- At 16 tests at once, 5300 s takes about 330 s. smartest gives these tests the minimum weight of 0.1 and ran up to 130 at once.
+- The CPU time alone would allow about 20 s. What is left is the limit of 10 tests per core and the longest tests (some take 20 s).
+- Three tests failed once each in three runs. They are timing-sensitive. The failures were at 16, 49 and 125 tests in flight, so with this little data they don't follow concurrency.
+- Timing-sensitive tests are a fault of the tests, but smartest will meet them more often than other runners, because it loads the machine more. It needs an answer:
+  - Retry a failed test alone at the end of the run. If it passes, report it as flaky, not failed.
+  - Remember this in the history, and give such a test more room in later runs (a higher weight, or a start only when the load is low).
+
+## Third real project: openvet (1133 tests)
+
+smartest 6.3 s (estimated 5.4 s), nextest 7.6 s; 61 s of CPU time.
+
+- The run can't be shorter than its longest test, `openvet-bench::budgets populate_then_cold_then_warm_lookups_within_budgets`, which takes 6.3 s. smartest starts it first, so the run ends when it does.
+- Found a gap: `assert_cmd` reads `CARGO_BIN_EXE_<name>` when the test runs. smartest now sets it for integration tests and benches, like nextest.
+
+## Fourth real project: btrfsutils (1200 tests)
+
+smartest 2.8 s (estimated 2.9 s), nextest 4.0 s; 38 s of CPU time, up to 28 tests at once.
+
+- CPU time on 16 threads allows 2.4 s, so smartest is close to the limit. The gain comes from running more than 16 tests at once where they don't use a full core.
+- nextest reports 269 skipped (ignored) tests. smartest leaves them out without saying so; it should report the count.
+
+## Fifth real project: cells (1213 tests)
+
+smartest 1.5 s (estimated 1.5 s), nextest 1.9 s; 22.4 s of CPU time, up to 18 tests at once.
+
+- CPU-bound: CPU time on 16 threads allows 1.4 s, and smartest is at that limit.
+- At about 1 ms per test, the runner's own cost per test is a large part of the difference.
+
 ## Next steps
 
-1. **Try it on real workspaces**, one mostly unit tests and one heavy on integration tests. This decides whether the rest is worth building.
-2. **Make it a usable runner**: timeouts, Ctrl-C handling, a progress bar, retries, the environment cargo sets for tests (`CARGO_*`, library paths), `cargo smartest stats`.
-3. **Change detection**: `--changed-since`, `--dirty`, `--staged`. Independent of scheduling, so it can come first if it turns out to be the more useful feature.
-4. **Broker**: socket and machine-wide budget, for coordination between runs and a memory limit that follows what is free now rather than what was free at launch.
-5. **Better measurements and feedback**: cgroups for child processes, PSI to back off under pressure, `--wrap valgrind`.
+1. **Try it on more real workspaces.** Done for git-lfs (no gain, CPU-bound) and tmux-rs (4 times faster, tests that wait).
+2. **Detect shared bottlenecks** from the history (wall time that grows with concurrency), and add a way to run setup once before the tests.
+3. **Make it a usable runner**: timeouts, Ctrl-C handling, a progress bar, retries, the environment cargo sets for tests (`CARGO_*`, library paths), `cargo smartest stats`.
+4. **Change detection**: `--changed-since`, `--dirty`, `--staged`. Independent of scheduling, so it can come first if it turns out to be the more useful feature.
+5. **Broker**: socket and machine-wide budget, for coordination between runs and a memory limit that follows what is free now rather than what was free at launch.
+6. **Better measurements and feedback**: cgroups for child processes, PSI to back off under pressure, `--wrap valgrind`.
 
 Known gaps in the prototype:
 
