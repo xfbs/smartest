@@ -10,7 +10,6 @@ const CELLS: [char; 9] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉', 
 const FRAME: Duration = Duration::from_millis(80);
 const MAX_BAR: usize = 30;
 const MIN_BAR: usize = 8;
-const GAUGE: usize = 8;
 /// A test that takes at least this long has its duration highlighted.
 const SLOW: Duration = Duration::from_secs(10);
 
@@ -53,9 +52,6 @@ pub struct Progress {
     pub total: usize,
     pub running: usize,
     pub failed: usize,
-    /// Cores the running tests are expected to keep busy, and the budget.
-    pub cpu: f64,
-    pub cpu_budget: f64,
     /// Seconds left.
     pub eta: Option<f64>,
 }
@@ -154,9 +150,6 @@ impl Ui {
             (format!(" {:>3}%", (fraction * 100.0) as u32), BOLD),
             (format!("  {}/{}", progress.done, progress.total), ""),
         ];
-        if progress.failed > 0 {
-            parts.push((format!("  {} failed", progress.failed), RED));
-        }
         if let Some(eta) = progress.eta {
             // Whole seconds: anything finer only flickers.
             parts.push((
@@ -165,13 +158,9 @@ impl Ui {
             ));
         }
         parts.push((format!("  {} running", progress.running), CYAN));
-        let busy = ((progress.cpu / progress.cpu_budget.max(1e-6)).clamp(0.0, 1.0) * GAUGE as f64)
-            .round() as usize;
-        let gauge = format!("{}{}", "▮".repeat(busy), "▯".repeat(GAUGE - busy));
-        parts.push((
-            format!("  cpu {gauge} {:.1}/{}", progress.cpu, progress.cpu_budget),
-            PLAIN_YELLOW,
-        ));
+        if progress.failed > 0 {
+            parts.push((format!("  {} failed", progress.failed), RED));
+        }
 
         // One column is left free, so that the cursor never wraps.
         let room = terminal_width().saturating_sub(1);

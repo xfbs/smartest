@@ -535,8 +535,6 @@ fn run(args: &RunArgs) -> Result<u8> {
                 total: tests.len(),
                 running: running.len(),
                 failed: failures.len() + retry.len() + awaiting.len(),
-                cpu: used.cpu,
-                cpu_budget: budget.cpu,
                 eta: eta.map(|eta| (eta - eta_at.elapsed().as_secs_f64()).max(0.0)),
             });
 
