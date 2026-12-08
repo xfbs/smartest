@@ -22,6 +22,8 @@ pub struct Record<'a> {
     pub max_rss_kb: u64,
     /// Tests running at the moment this one started, itself included.
     pub concurrent: usize,
+    /// 1 for the first run of the test in this invocation, 2 for its first retry.
+    pub attempt: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -69,17 +71,22 @@ impl Db {
                 wall_us INTEGER NOT NULL,
                 cpu_us INTEGER NOT NULL,
                 max_rss_kb INTEGER NOT NULL,
-                concurrent INTEGER NOT NULL
+                concurrent INTEGER NOT NULL,
+                attempt INTEGER NOT NULL DEFAULT 1
             );
             CREATE INDEX IF NOT EXISTS runs_by_test ON runs (profile, binary, test, id);",
         )?;
+        // Databases from before retries don't have this column.
+        if conn.prepare("SELECT attempt FROM runs LIMIT 0").is_err() {
+            conn.execute_batch("ALTER TABLE runs ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1")?;
+        }
         Ok(Db(conn))
     }
 
     pub fn record(&self, r: &Record) -> Result<()> {
         self.0.execute(
-            "INSERT INTO runs (binary, test, profile, passed, wall_us, cpu_us, max_rss_kb, concurrent)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO runs (binary, test, profile, passed, wall_us, cpu_us, max_rss_kb, concurrent, attempt)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 r.binary,
                 r.test,
@@ -88,7 +95,8 @@ impl Db {
                 r.wall_us as i64,
                 r.cpu_us as i64,
                 r.max_rss_kb as i64,
-                r.concurrent as i64
+                r.concurrent as i64,
+                r.attempt as i64
             ],
         )?;
         Ok(())

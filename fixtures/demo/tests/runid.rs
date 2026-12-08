@@ -10,3 +10,18 @@ fn run_id_is_set() {
 #[test]
 #[ignore]
 fn ignored_runs_only_on_request() {}
+
+/// Fails the first time it runs in a smartest invocation, and passes after
+/// that. Run with `--ignored flaky`.
+#[test]
+#[ignore]
+fn flaky_passes_on_the_second_attempt() {
+    let Ok(id) = std::env::var("SMARTEST_RUN_ID") else { return };
+    let marker = std::env::temp_dir().join(format!("smartest-flaky-{id}"));
+    if marker.exists() {
+        std::fs::remove_file(marker).unwrap();
+    } else {
+        std::fs::write(marker, "").unwrap();
+        panic!("first attempt");
+    }
+}

@@ -100,6 +100,10 @@ struct RunArgs {
     /// recent run and at least 60 s; 300 s for a test without history)
     #[arg(long, value_name = "SECONDS")]
     timeout: Option<f64>,
+    /// How often to run a failed test again, alone, after all others are done.
+    /// A test that then passes is reported as flaky and does not fail the run.
+    #[arg(long, default_value_t = 1, value_name = "COUNT")]
+    retries: usize,
 }
 
 struct Outcome {
@@ -293,7 +297,7 @@ fn run(args: &RunArgs) -> Result<u8> {
     let unknown = known.iter().filter(|estimate| estimate.is_none()).count();
 
     let cores = std::thread::available_parallelism()?.get() as f64;
-    let budget = Budget {
+    let mut budget = Budget {
         cpu: args.jobs.unwrap_or(cores),
         mem_kb: match args.mem_mb {
             Some(mb) => mb * 1024,
@@ -375,7 +379,13 @@ fn run(args: &RunArgs) -> Result<u8> {
     let started = Instant::now();
     let mut used = Used::default();
     let mut running: Vec<Running> = Vec::new();
+    // A failure is the test, what happened, and its output. `failures` are
+    // final, `retry` will run again in the next round, and `awaiting` are the
+    // failures of the last round whose tests are running again in this one.
     let mut failures: Vec<(usize, String, String)> = Vec::new();
+    let (mut retry, mut awaiting) = (Vec::new(), Vec::new());
+    let mut flaky: Vec<(usize, usize)> = Vec::new();
+    let mut round = 1;
     let (mut done, mut peak_concurrency, mut total_cpu) = (0, 0, Duration::ZERO);
     let mut eta = predicted;
     let mut eta_at = Instant::now();
@@ -388,7 +398,9 @@ fn run(args: &RunArgs) -> Result<u8> {
             let received = INTERRUPTS.load(Ordering::Relaxed);
             if received > interrupts {
                 if interrupts == 0 {
-                    not_run = queue.len() + running.len();
+                    // Tests that were waiting for another attempt stay failed.
+                    not_run = if round == 1 { queue.len() + running.len() } else { 0 };
+                    failures.extend(awaiting.drain(..).chain(retry.drain(..)));
                     queue.clear();
                     if !running.is_empty() {
                         eprintln!("\nInterrupted. Stopping {} tests; interrupt again to kill them.", running.len());
@@ -426,7 +438,17 @@ fn run(args: &RunArgs) -> Result<u8> {
                 scope.spawn(move || sender.send((index, wait(pid, &reap, since, log))));
             }
             if running.is_empty() {
-                return Ok(());
+                if retry.is_empty() {
+                    return Ok(());
+                }
+                // Next round: what failed runs again, one test at a time, so
+                // that nothing else on the machine is in its way.
+                round += 1;
+                budget.max_concurrent = 1;
+                queue = retry.iter().map(|failure: &(usize, String, String)| failure.0).collect();
+                awaiting = std::mem::take(&mut retry);
+                eprintln!("\nRunning {} failed tests again, one at a time", queue.len());
+                continue;
             }
 
             // Wait for a test to finish, for the next one to run out of time, or for Ctrl-C.
@@ -453,7 +475,8 @@ fn run(args: &RunArgs) -> Result<u8> {
                 // The test was stopped, so its result and measurements mean nothing.
                 continue;
             }
-            done += 1;
+            awaiting.retain(|failure| failure.0 != index);
+            done += usize::from(round == 1);
             total_cpu += outcome.cpu;
             db.record(&Record {
                 binary: &binaries[tests[index].binary].id,
@@ -464,6 +487,7 @@ fn run(args: &RunArgs) -> Result<u8> {
                 cpu_us: outcome.cpu.as_micros() as u64,
                 max_rss_kb: outcome.max_rss_kb,
                 concurrent,
+                attempt: round,
             })?;
 
             // Simulating is quadratic in the worst case, so don't do it for every test.
@@ -478,7 +502,9 @@ fn run(args: &RunArgs) -> Result<u8> {
             let remaining = eta.map(|eta| (eta - eta_at.elapsed().as_secs_f64()).max(0.0));
             eprintln!(
                 "{} [{:>7.3}s] {:>4.1} cpu {:>6} MiB  {:>width$}/{}{}  {}",
-                if outcome.passed {
+                if outcome.passed && round > 1 {
+                    "FLKY"
+                } else if outcome.passed {
                     "PASS"
                 } else if timed_out {
                     "TIME"
@@ -500,7 +526,10 @@ fn run(args: &RunArgs) -> Result<u8> {
                 } else {
                     "FAIL".into()
                 };
-                failures.push((index, what, read_log(&outcome.log)));
+                let failure = (index, what, read_log(&outcome.log));
+                if round <= args.retries { retry.push(failure) } else { failures.push(failure) }
+            } else if round > 1 {
+                flaky.push((index, round));
             }
         }
     })?;
@@ -509,12 +538,19 @@ fn run(args: &RunArgs) -> Result<u8> {
     for (index, what, output) in &failures {
         eprintln!("\n--- {what}: {} ---\n{}", label(&tests[*index]), output.trim_end());
     }
+    if !flaky.is_empty() {
+        eprintln!();
+    }
+    for (index, attempt) in &flaky {
+        eprintln!("FLAKY: {} (failed, then passed on attempt {attempt})", label(&tests[*index]));
+    }
     let elapsed = started.elapsed().as_secs_f64();
     let interrupted = interrupts > 0;
     eprintln!(
-        "\n{}{} passed, {} failed{}{skipped_note} in {}{}; {} of CPU time, up to {} tests at once",
+        "\n{}{} passed{}, {} failed{}{skipped_note} in {}{}; {} of CPU time, up to {} tests at once",
         if interrupted { "Interrupted: " } else { "" },
         done - failures.len(),
+        if flaky.is_empty() { String::new() } else { format!(" ({} flaky)", flaky.len()) },
         failures.len(),
         if interrupted { format!(", {not_run} not run") } else { String::new() },
         seconds(elapsed),
