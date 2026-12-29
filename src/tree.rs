@@ -1,254 +1,198 @@
 //! The state of a git checkout as a tree hash, the same one git would give a
 //! commit of that state. Computed in memory: nothing is written to the
 //! repository, and the index is not touched.
+//!
+//! Only the trees on the way to a changed file are loaded and hashed again.
+//! Every other tree keeps the hash it has in the checked out commit.
 
 // Not wired into the runner yet.
 #![allow(dead_code)]
 
-use anyhow::{Context, Result, bail};
-use sha1::{Digest, Sha1};
+use anyhow::{Context, Result};
+use gix::bstr::{BString, ByteSlice};
+use gix::objs::tree::{Entry, EntryKind, EntryMode};
+use gix::objs::{Kind, Tree, WriteTo};
+use gix::status::{Submodule, UntrackedFiles, tree_index::TrackRenames};
+use gix::submodule::config::Ignore;
+use gix::{ObjectId, Repository};
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
-use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 
-pub type Hash = [u8; 20];
-
-const MODE_FILE: u32 = 0o100644;
-const MODE_EXECUTABLE: u32 = 0o100755;
-const MODE_SYMLINK: u32 = 0o120000;
-const MODE_TREE: u32 = 0o040000;
-
-/// A file, symlink or submodule in a tree.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Entry {
-    pub mode: u32,
-    pub hash: Hash,
+/// What differs from a tree, as a tree of its own.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Dirty {
+    /// A file or symlink with this content.
+    File { mode: EntryMode, id: ObjectId },
+    /// Nothing is here any more.
+    Deleted,
+    /// A directory with changes inside, by name.
+    Dir(BTreeMap<BString, Dirty>),
 }
 
-/// Every file of a tree, by its path from the root of the repository.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Snapshot {
-    pub files: BTreeMap<Vec<u8>, Entry>,
-}
-
-pub fn hex(hash: &Hash) -> String {
-    hash.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn unhex(text: &[u8]) -> Result<Hash> {
-    let text = std::str::from_utf8(text)?;
-    if text.len() == 64 {
-        bail!("repositories with SHA-256 object names are not supported");
-    }
-    if text.len() != 40 {
-        bail!("not an object name: {text}");
-    }
-    let mut hash = Hash::default();
-    for (index, byte) in hash.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&text[2 * index..2 * index + 2], 16)?;
-    }
-    Ok(hash)
-}
-
-/// The hash of a git object of the given kind and size, with its content coming from `content`.
-fn object(kind: &str, size: u64, mut content: impl Read) -> Result<Hash> {
-    let mut hasher = Sha1::new();
-    hasher.update(format!("{kind} {size}\0").as_bytes());
-    let mut buffer = [0u8; 64 * 1024];
-    let mut read = 0;
-    loop {
-        let count = content.read(&mut buffer)?;
-        if count == 0 {
-            break;
+impl Dirty {
+    /// Record `change` at `path`, a path with `/` between its parts.
+    pub fn insert(&mut self, path: &[u8], change: Dirty) {
+        // Where a directory became a file, its old files are reported as
+        // deleted. The file says as much.
+        if matches!(self, Dirty::File { .. }) && change == Dirty::Deleted {
+            return;
         }
-        hasher.update(&buffer[..count]);
-        read += count as u64;
+        // Something below this is there, so this is a directory now,
+        // whatever it was before.
+        if !matches!(self, Dirty::Dir(_)) {
+            *self = Dirty::Dir(BTreeMap::new());
+        }
+        let Dirty::Dir(children) = self else { unreachable!() };
+        match path.find_byte(b'/') {
+            Some(slash) => children
+                .entry(path[..slash].into())
+                .or_insert_with(|| Dirty::Dir(BTreeMap::new()))
+                .insert(&path[slash + 1..], change),
+            None => {
+                // A file that became a directory is reported as deleted,
+                // next to the files that are now below it. Those win.
+                let directory = matches!(children.get(path.as_bstr()), Some(Dirty::Dir(_)));
+                if !(directory && change == Dirty::Deleted) {
+                    children.insert(path.into(), change);
+                }
+            }
+        }
     }
-    if read != size {
-        bail!("file changed while it was read");
-    }
-    Ok(hasher.finalize().into())
 }
 
-fn git(root: &Path, args: &[&str]) -> Result<std::process::Output> {
-    Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .with_context(|| format!("running git {}", args.join(" ")))
+/// The repository that `dir` is in.
+pub fn open(dir: &Path) -> Result<Repository> {
+    Ok(gix::discover(dir)?)
 }
 
-fn git_stdout(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = git(root, args)?;
-    if !output.status.success() {
-        bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&output.stderr).trim());
-    }
-    Ok(output.stdout)
+/// The root of the working tree.
+pub fn root(repo: &Repository) -> Result<&Path> {
+    repo.workdir().context("the repository has no working tree")
 }
 
-/// The root of the checkout that `dir` is in.
-pub fn toplevel(dir: &Path) -> Result<PathBuf> {
-    let stdout = git_stdout(dir, &["rev-parse", "--show-toplevel"])?;
-    Ok(PathBuf::from(OsStr::from_bytes(stdout.trim_ascii_end())))
+/// The tree of the commit that is checked out. The empty tree before the first commit.
+pub fn head_tree(repo: &Repository) -> Result<ObjectId> {
+    Ok(repo.head_tree_id_or_empty()?.detach())
 }
 
-/// What is at `path` in the working tree, as git would store it. `None` if
-/// there is nothing that git tracks: no file, or a directory.
-fn worktree_entry(path: &Path) -> Result<Option<Entry>> {
+/// What is at `path` in the working tree, as git would store it.
+fn worktree_change(repo: &Repository, path: &Path) -> Result<Dirty> {
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
-        return Ok(None);
+        return Ok(Dirty::Deleted);
     };
+    let blob = |data: &[u8]| gix::objs::compute_hash(repo.object_hash(), Kind::Blob, data);
     if metadata.is_symlink() {
         let target = std::fs::read_link(path)?;
-        let target = target.as_os_str().as_bytes();
-        let hash = object("blob", target.len() as u64, target)?;
-        Ok(Some(Entry { mode: MODE_SYMLINK, hash }))
+        let id = blob(target.as_os_str().as_bytes())?;
+        Ok(Dirty::File { mode: EntryKind::Link.into(), id })
     } else if metadata.is_file() {
-        let file = std::fs::File::open(path)?;
         // Git only keeps whether the owner may execute the file.
         let executable = metadata.permissions().mode() & 0o100 != 0;
-        let mode = if executable { MODE_EXECUTABLE } else { MODE_FILE };
-        Ok(Some(Entry { mode, hash: object("blob", metadata.len(), file)? }))
+        let kind = if executable { EntryKind::BlobExecutable } else { EntryKind::Blob };
+        let id = blob(&std::fs::read(path)?)?;
+        Ok(Dirty::File { mode: kind.into(), id })
     } else {
-        Ok(None)
+        // A directory where a file was. Its files are reported one by one.
+        Ok(Dirty::Deleted)
     }
 }
 
-enum Node {
-    File(Entry),
-    Dir(BTreeMap<Vec<u8>, Node>),
+/// Everything in the working tree that differs from the checked out commit,
+/// staged or not, with every untracked file that is not ignored.
+pub fn dirty(repo: &Repository) -> Result<Dirty> {
+    let root = root(repo)?;
+    let status = repo
+        .status(gix::progress::Discard)?
+        .untracked_files(UntrackedFiles::Files)
+        .index_worktree_rewrites(None)
+        .tree_index_track_renames(TrackRenames::Disabled)
+        // A submodule stays at the commit that is recorded for it.
+        .index_worktree_submodules(Submodule::Given { ignore: Ignore::All, check_dirty: false });
+    let mut dirty = Dirty::Dir(BTreeMap::new());
+    for item in status.into_iter(None)? {
+        // How it changed does not matter: the working tree says what is there now.
+        let item = item?;
+        let path = item.location();
+        let change = worktree_change(repo, &root.join(gix::path::from_bstr(path)?))?;
+        dirty.insert(path, change);
+    }
+    Ok(dirty)
 }
 
-impl Node {
-    fn insert(&mut self, path: &[u8], entry: Entry) {
-        let Node::Dir(children) = self else { return };
-        match path.iter().position(|byte| *byte == b'/') {
-            None => {
-                children.insert(path.to_vec(), Node::File(entry));
-            }
-            Some(slash) => {
-                let child = children
-                    .entry(path[..slash].to_vec())
-                    .or_insert_with(|| Node::Dir(BTreeMap::new()));
-                // A file where a directory is needed cannot be in one tree.
-                if matches!(child, Node::File(_)) {
-                    *child = Node::Dir(BTreeMap::new());
+/// The hash of `tree` with the changes in `dirty` applied. `None` stands
+/// for a tree without entries, which git does not store, both as `tree` and
+/// as the result.
+pub fn rebuild(
+    repo: &Repository,
+    tree: Option<ObjectId>,
+    dirty: &BTreeMap<BString, Dirty>,
+) -> Result<Option<ObjectId>> {
+    let tree = tree.filter(|id| !id.is_empty_tree());
+    if dirty.is_empty() {
+        return Ok(tree);
+    }
+    let mut entries: Vec<Entry> = match tree {
+        Some(id) => Tree::from(repo.find_tree(id)?.decode()?).entries,
+        None => Vec::new(),
+    };
+    for (name, change) in dirty {
+        let position = entries.iter().position(|entry| entry.filename == *name);
+        let replacement = match change {
+            Dirty::File { mode, id } => Some((*mode, *id)),
+            Dirty::Deleted => {
+                // A submodule is a directory in the working tree, which
+                // looks like nothing to us. Keep what is recorded.
+                if position.is_some_and(|position| entries[position].mode.is_commit()) {
+                    continue;
                 }
-                child.insert(&path[slash + 1..], entry);
+                None
             }
-        }
-    }
-
-    fn entry(&self) -> Entry {
-        let children = match self {
-            Node::File(entry) => return *entry,
-            Node::Dir(children) => children,
+            Dirty::Dir(children) => {
+                // Changes below something that was not a directory start from nothing.
+                let before = position
+                    .map(|position| &entries[position])
+                    .filter(|entry| entry.mode.is_tree())
+                    .map(|entry| entry.oid);
+                rebuild(repo, before, children)?.map(|id| (EntryKind::Tree.into(), id))
+            }
         };
-        // Git sorts the entries of a tree by name, with a directory sorted
-        // as if its name ended in a slash.
-        let mut entries: Vec<(Vec<u8>, &[u8], Entry)> = children
-            .iter()
-            .map(|(name, node)| {
-                let mut key = name.clone();
-                if matches!(node, Node::Dir(_)) {
-                    key.push(b'/');
-                }
-                (key, name.as_slice(), node.entry())
-            })
-            .collect();
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut content = Vec::new();
-        for (_, name, entry) in entries {
-            content.extend_from_slice(format!("{:o} ", entry.mode).as_bytes());
-            content.extend_from_slice(name);
-            content.push(0);
-            content.extend_from_slice(&entry.hash);
+        match (position, replacement) {
+            (Some(position), Some((mode, oid))) => {
+                entries[position].mode = mode;
+                entries[position].oid = oid;
+            }
+            (Some(position), None) => {
+                entries.remove(position);
+            }
+            (None, Some((mode, oid))) => entries.push(Entry { mode, filename: name.clone(), oid }),
+            (None, None) => {}
         }
-        let hash = object("tree", content.len() as u64, content.as_slice())
-            .expect("reading from memory does not fail");
-        Entry { mode: MODE_TREE, hash }
     }
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    // Git's order: by name, with a directory sorted as if its name ended in a slash.
+    entries.sort();
+    let mut content = Vec::new();
+    Tree { entries }.write_to(&mut content)?;
+    Ok(Some(gix::objs::compute_hash(repo.object_hash(), Kind::Tree, &content)?))
 }
 
-impl Snapshot {
-    /// The tree of the commit that is checked out. Empty before the first commit.
-    pub fn head(root: &Path) -> Result<Self> {
-        if !git(root, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])?.status.success() {
-            return Ok(Snapshot::default());
-        }
-        Self::commit(root, "HEAD")
-    }
-
-    /// The tree of a commit.
-    pub fn commit(root: &Path, commit: &str) -> Result<Self> {
-        let stdout = git_stdout(root, &["ls-tree", "-r", "-z", "--full-tree", commit])?;
-        let mut files = BTreeMap::new();
-        // Each record is `<mode> <type> <hash>\t<path>`.
-        for record in stdout.split(|byte| *byte == 0).filter(|record| !record.is_empty()) {
-            let tab =
-                record.iter().position(|byte| *byte == b'\t').context("git ls-tree record")?;
-            let mut fields = record[..tab].split(|byte| *byte == b' ');
-            let mode = fields.next().context("git ls-tree mode")?;
-            let mode = u32::from_str_radix(std::str::from_utf8(mode)?, 8)?;
-            let hash = unhex(fields.nth(1).context("git ls-tree hash")?)?;
-            files.insert(record[tab + 1..].to_vec(), Entry { mode, hash });
-        }
-        Ok(Snapshot { files })
-    }
-
-    /// The working tree: the checked out commit with every change on top,
-    /// staged or not, and every untracked file that is not ignored. This is
-    /// the tree that `git add --all` and a commit would record.
-    pub fn worktree(root: &Path) -> Result<Self> {
-        let mut snapshot = Self::head(root)?;
-        let stdout = git_stdout(
-            root,
-            &["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"],
-        )?;
-        // Each record is `XY <path>`. What changed does not matter: the
-        // working tree says what is there now.
-        for record in stdout.split(|byte| *byte == 0).filter(|record| record.len() > 3) {
-            let path = &record[3..];
-            // An untracked directory is only listed as such when it is a
-            // repository of its own, which `git add` does not descend into.
-            if path.ends_with(b"/") {
-                continue;
-            }
-            let file = root.join(OsStr::from_bytes(path));
-            if file.is_dir() && !file.is_symlink() {
-                // A submodule with changes inside, or a directory that took
-                // the place of a file. Its files have records of their own.
-                if snapshot.files.get(path).is_some_and(|entry| entry.mode & 0o170000 != 0o160000) {
-                    snapshot.files.remove(path);
-                }
-                continue;
-            }
-            match worktree_entry(&file)? {
-                Some(entry) => snapshot.files.insert(path.to_vec(), entry),
-                None => snapshot.files.remove(path),
-            };
-        }
-        Ok(snapshot)
-    }
-
-    /// The hash of the tree object that holds these files.
-    pub fn tree_hash(&self) -> Hash {
-        let mut root = Node::Dir(BTreeMap::new());
-        for (path, entry) in &self.files {
-            root.insert(path, *entry);
-        }
-        root.entry().hash
-    }
+/// The tree hash of the working tree: the one that `git add --all` and a
+/// commit would record.
+pub fn worktree_tree(repo: &Repository) -> Result<ObjectId> {
+    let Dirty::Dir(dirty) = dirty(repo)? else { unreachable!("the root is a directory") };
+    let tree = rebuild(repo, Some(head_tree(repo)?), &dirty)?;
+    Ok(tree.unwrap_or_else(|| ObjectId::empty_tree(repo.object_hash())))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+    use std::process::Command;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A repository to test against, removed when dropped.
@@ -320,7 +264,7 @@ mod tests {
         }
 
         fn actual(&self) -> String {
-            hex(&Snapshot::worktree(&self.0).unwrap().tree_hash())
+            worktree_tree(&open(&self.0).unwrap()).unwrap().to_string()
         }
 
         /// A repository with a few committed files in nested directories.
@@ -336,17 +280,9 @@ mod tests {
     }
 
     #[test]
-    fn blob_hash_matches_git() {
-        // `printf 'hello\n' | git hash-object --stdin`
-        let hash = object("blob", 6, &b"hello\n"[..]).unwrap();
-        assert_eq!(hex(&hash), "ce013625030ba8dba906f756967f9e9ca394464a");
-    }
-
-    #[test]
     fn empty_tree() {
         // The well-known hash of the empty tree.
         let empty = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-        assert_eq!(hex(&Snapshot::default().tree_hash()), empty);
         let repo = Repo::new();
         assert_eq!(repo.actual(), empty);
     }
@@ -363,18 +299,8 @@ mod tests {
     fn clean_tree_is_the_tree_of_head() {
         let repo = Repo::with_files();
         let head = repo.git(&["rev-parse", "HEAD^{tree}"]);
-        assert_eq!(hex(&Snapshot::head(&repo.0).unwrap().tree_hash()), head);
+        assert_eq!(head_tree(&open(&repo.0).unwrap()).unwrap().to_string(), head);
         assert_eq!(repo.actual(), head);
-    }
-
-    #[test]
-    fn older_commit() {
-        let repo = Repo::with_files();
-        let first = repo.git(&["rev-parse", "HEAD^{tree}"]);
-        repo.write("src/lib.rs", "pub fn two() {}\n");
-        repo.commit();
-        assert_eq!(hex(&Snapshot::commit(&repo.0, "HEAD~1").unwrap().tree_hash()), first);
-        assert_ne!(repo.actual(), first);
     }
 
     #[test]
@@ -531,12 +457,116 @@ mod tests {
     #[test]
     fn toplevel_from_a_subdirectory() {
         let repo = Repo::with_files();
-        let top = toplevel(&repo.0.join("src/nested")).unwrap();
+        let found = open(&repo.0.join("src/nested")).unwrap();
+        let top = root(&found).unwrap();
         assert_eq!(top.canonicalize().unwrap(), repo.0.canonicalize().unwrap());
     }
 
     #[test]
     fn outside_a_repository() {
-        assert!(toplevel(Path::new("/")).is_err());
+        assert!(open(Path::new("/")).is_err());
+    }
+
+    fn blob(content: &str) -> Dirty {
+        let id = gix::objs::compute_hash(gix::hash::Kind::Sha1, Kind::Blob, content.as_bytes());
+        Dirty::File { mode: EntryKind::Blob.into(), id: id.unwrap() }
+    }
+
+    /// `rebuild` on the tree of `HEAD` with the given changes.
+    fn rebuilt(repo: &Repo, changes: Vec<(&str, Dirty)>) -> String {
+        let mut dirty = Dirty::Dir(BTreeMap::new());
+        for (path, change) in changes {
+            dirty.insert(path.as_bytes(), change);
+        }
+        let Dirty::Dir(dirty) = dirty else { unreachable!() };
+        let git = open(&repo.0).unwrap();
+        let tree = rebuild(&git, Some(head_tree(&git).unwrap()), &dirty).unwrap();
+        tree.unwrap_or_else(|| ObjectId::empty_tree(gix::hash::Kind::Sha1)).to_string()
+    }
+
+    #[test]
+    fn rebuild_without_changes_keeps_the_tree() {
+        let repo = Repo::with_files();
+        assert_eq!(rebuilt(&repo, vec![]), repo.git(&["rev-parse", "HEAD^{tree}"]));
+    }
+
+    #[test]
+    fn rebuild_applies_changes_without_looking_at_the_working_tree() {
+        let repo = Repo::with_files();
+        let changes = vec![
+            ("src/lib.rs", blob("pub fn changed() {}\n")),
+            ("src/nested/deep/more.rs", blob("// more\n")),
+            ("brand/new/file.txt", blob("new\n")),
+            ("tests/it.rs", Dirty::Deleted),
+            ("not/there.txt", Dirty::Deleted),
+        ];
+        let hash = rebuilt(&repo, changes);
+        // Nothing was written yet. Now make the same changes for real.
+        repo.write("src/lib.rs", "pub fn changed() {}\n");
+        repo.write("src/nested/deep/more.rs", "// more\n");
+        repo.write("brand/new/file.txt", "new\n");
+        std::fs::remove_file(repo.0.join("tests/it.rs")).unwrap();
+        assert_eq!(hash, repo.expected());
+    }
+
+    #[test]
+    fn rebuild_drops_a_directory_that_becomes_empty() {
+        let repo = Repo::with_files();
+        let hash = rebuilt(&repo, vec![("src/nested/deep/mod.rs", Dirty::Deleted)]);
+        std::fs::remove_dir_all(repo.0.join("src/nested")).unwrap();
+        assert_eq!(hash, repo.expected());
+    }
+
+    #[test]
+    fn rebuild_to_nothing_is_the_empty_tree() {
+        let repo = Repo::new();
+        repo.write("dir/only.txt", "1\n");
+        repo.commit();
+        let hash = rebuilt(&repo, vec![("dir/only.txt", Dirty::Deleted)]);
+        assert_eq!(hash, "4b825dc642cb6eb9a060e54bf8d69288fbee4904");
+    }
+
+    #[test]
+    fn rebuild_does_not_load_trees_without_changes() {
+        let repo = Repo::with_files();
+        // Remove the object of the `tests` tree. A change elsewhere must
+        // still work, and a change inside it must fail.
+        let tests = repo.git(&["rev-parse", "HEAD:tests"]);
+        let object = repo.0.join(".git/objects").join(&tests[..2]).join(&tests[2..]);
+        std::fs::remove_file(object).unwrap();
+        let changes = vec![("src/lib.rs", blob("pub fn changed() {}\n"))];
+        assert_ne!(rebuilt(&repo, changes), repo.git(&["rev-parse", "HEAD^{tree}"]));
+
+        let mut dirty = Dirty::Dir(BTreeMap::new());
+        dirty.insert(b"tests/it.rs", Dirty::Deleted);
+        let Dirty::Dir(dirty) = dirty else { unreachable!() };
+        let git = open(&repo.0).unwrap();
+        assert!(rebuild(&git, Some(head_tree(&git).unwrap()), &dirty).is_err());
+    }
+
+    #[test]
+    fn insert_keeps_a_file_over_deleted_files_below_it() {
+        let mut one = Dirty::Dir(BTreeMap::new());
+        one.insert(b"a", blob("a\n"));
+        one.insert(b"a/b", Dirty::Deleted);
+        let mut other = Dirty::Dir(BTreeMap::new());
+        other.insert(b"a/b", Dirty::Deleted);
+        other.insert(b"a", blob("a\n"));
+        assert_eq!(one, other);
+        let Dirty::Dir(children) = one else { unreachable!() };
+        assert!(matches!(children.get(b"a".as_bstr()), Some(Dirty::File { .. })));
+    }
+
+    #[test]
+    fn insert_keeps_a_directory_over_a_deleted_file() {
+        let mut one = Dirty::Dir(BTreeMap::new());
+        one.insert(b"a", Dirty::Deleted);
+        one.insert(b"a/b", blob("b\n"));
+        let mut other = Dirty::Dir(BTreeMap::new());
+        other.insert(b"a/b", blob("b\n"));
+        other.insert(b"a", Dirty::Deleted);
+        assert_eq!(one, other);
+        let Dirty::Dir(children) = one else { unreachable!() };
+        assert!(matches!(children.get(b"a".as_bstr()), Some(Dirty::Dir(_))));
     }
 }
