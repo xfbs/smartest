@@ -277,6 +277,11 @@ impl Workspace {
     }
 }
 
+/// The directory of the workspace that `metadata` is about.
+pub fn workspace_dir(metadata: &Value) -> Result<&Path> {
+    Ok(Path::new(metadata["workspace_root"].as_str().context("no workspace_root")?))
+}
+
 /// The output of `cargo metadata` for the workspace of `manifest`, or of
 /// the current directory, with all packages it depends on.
 pub fn metadata(manifest: Option<&Path>) -> Result<Value> {

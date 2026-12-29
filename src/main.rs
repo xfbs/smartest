@@ -400,7 +400,11 @@ fn run(args: &RunArgs) -> Result<u8> {
     // whoever names a test wants to see it run.
     let skipping = !args.force_all && complete && !args.include_ignored;
     let manifest = args.manifest_path.as_deref();
-    let mut plan = match Plan::new(manifest, profile, &args.packages, &db) {
+    // What is wrong with the workspace or its config file is said now, not
+    // after a build.
+    let metadata = impact::metadata(manifest)?;
+    let config = config::load(impact::workspace_dir(&metadata)?)?;
+    let mut plan = match Plan::with(&metadata, &config, profile, &args.packages, &db) {
         Ok(plan) => Some(plan),
         Err(error) => {
             if skipping {
@@ -436,7 +440,7 @@ fn run(args: &RunArgs) -> Result<u8> {
     let project = context::project(&build.root);
     // Tests only get the variables that are known not to matter, or to
     // matter in a way that is kept track of.
-    let (env, removed) = config::load(&build.root)?.env.filter(std::env::vars_os());
+    let (env, removed) = config.env.filter(std::env::vars_os());
     if args.verbose && !removed.is_empty() {
         eprintln!("Not handed to tests: {}", removed.join(", "));
     }

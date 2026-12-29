@@ -64,4 +64,5 @@ It adds to both lists.
 
 - Having both files is an error.
 - A key that smartest does not know is an error.
+- An error in the file ends the run before anything is built.
 - A change to the file reruns everything.

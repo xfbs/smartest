@@ -3,12 +3,14 @@
 //! See `spec/selection.md`.
 
 use crate::baseline::{self, Baseline};
+use crate::config::{self, Config};
 use crate::db::{Context, Db};
 use crate::discover::Build;
 use crate::impact::Workspace;
 use crate::inputs::{self, Inputs, LOCK, Roots, Units};
-use crate::{config, context, impact, trace, tree};
+use crate::{context, impact, trace, tree};
 use anyhow::{Context as _, Result, bail};
+use serde_json::Value;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -131,14 +133,26 @@ impl Plan {
         db: &Db,
     ) -> Result<Self> {
         let metadata = impact::metadata(manifest)?;
-        let root = metadata["workspace_root"].as_str().context("no workspace_root")?;
-        let manifest = Path::new(root).join("Cargo.toml");
-        let repo = tree::open(Path::new(root))?;
-        let config = config::load(Path::new(root))?;
+        let config = config::load(impact::workspace_dir(&metadata)?)?;
+        Self::with(&metadata, &config, profile, selection, db)
+    }
+
+    /// As `new`, with what `cargo metadata` said about the workspace and
+    /// the config of the workspace.
+    pub fn with(
+        metadata: &Value,
+        config: &Config,
+        profile: &str,
+        selection: &[String],
+        db: &Db,
+    ) -> Result<Self> {
+        let root = impact::workspace_dir(metadata)?;
+        let manifest = root.join("Cargo.toml");
+        let repo = tree::open(root)?;
         let context = context::current(&manifest, profile, &config.env)?;
         let repo_root = tree::root(&repo)?.canonicalize()?;
-        let workspace = Workspace::from_metadata(&metadata, &repo_root)?;
-        let roots = Roots { workspace: Path::new(root).canonicalize()?, repo: repo_root };
+        let workspace = Workspace::from_metadata(metadata, &repo_root)?;
+        let roots = Roots { workspace: root.canonicalize()?, repo: repo_root };
 
         let members = workspace.members();
         if let Some(unknown) = selection.iter().find(|name| !members.contains(*name)) {
