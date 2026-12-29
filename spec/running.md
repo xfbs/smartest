@@ -7,17 +7,17 @@
     cargo smartest cache clear-timing  forget measurements of this project
     cargo smartest cache clear-tests   forget results of this project
 
-`cache` acts on the project of the current directory, or with `--all` on
-every project.
+`cache` acts on the project of the current directory, or with `--all` on every
+project.
 
 ## Build and listing
 
 1. smartest decides which targets to test, see [selection.md](selection.md).
-2. It runs `cargo test --no-run` for the packages of those targets, or
-   for the whole workspace if all are tested. cargo builds by package, so
-   targets that are not tested may be built too.
-3. It lists the tests of each test binary with `--list --format terse`,
-   and again with `--ignored` to learn which are ignored.
+2. It runs `cargo test --no-run` for the packages of those targets, or for the
+   whole workspace if all are tested. cargo builds by package, so targets that
+   are not tested may be built too.
+3. It lists the tests of each test binary with `--list --format terse`, and
+   again with `--ignored` to learn which are ignored.
 4. A binary that cannot be listed, such as one with `harness = false`, is
    skipped with a warning. Its tests do not run.
 
@@ -25,8 +25,8 @@ Doctests are not run.
 
 ## Which tests run
 
-- A filter keeps the tests whose name contains it. With several filters,
-  one has to match. The name is `<target> <path>`.
+- A filter keeps the tests whose name contains it. With several filters, one
+  has to match. The name is `<target> <path>`.
 - `-p` narrows the run to some packages of the workspace.
 - Tests marked `#[ignore]` do not run. `--ignored` runs only those,
   `--include-ignored` runs them as well.
@@ -34,43 +34,41 @@ Doctests are not run.
 
 ## One process per test
 
-Each test runs in a process of its own: the test binary with
-`--exact <path> --nocapture`, and `--ignored` for an ignored test.
+Each test runs in a process of its own: the test binary with `--exact <path>
+--nocapture`, and `--ignored` for an ignored test.
 
 - The working directory is the directory of the package.
 - The process is the leader of a new process group.
-- Standard input is empty. Standard output and error go to a file, which
-  is printed if the test fails.
+- Standard input is empty. Standard output and error go to a file, which is
+  printed if the test fails.
 - The environment is described in [environment.md](environment.md).
 - A test passes if the process exits with 0 before its timeout.
 
-For each attempt smartest measures wall time, CPU time (user and system)
-and peak memory of the process and the children it waited for.
+For each attempt smartest measures wall time, CPU time (user and system) and
+peak memory of the process and the children it waited for.
 
 ## Timeouts
 
 - With `--timeout`, that many seconds for every test.
-- Otherwise 10 times the longest of the test's last five passing runs,
-  and at least 60 s.
+- Otherwise 10 times the longest of the test's last five passing runs, and at
+  least 60 s.
 - 300 s for a test without history.
 
-When the time is up, the process group gets SIGTERM, and SIGKILL 5 s
-later. The test counts as failed.
+When the time is up, the process group gets SIGTERM, and SIGKILL 5 s later. The
+test counts as failed.
 
 ## Retries
 
 With `--retries N`, default 1:
 
-1. A test that fails runs again right away, with a weight of at least one
-   core.
+1. A test that fails runs again right away, with a weight of at least one core.
 2. If it fails again, it runs after all other tests, alone, up to N times.
-3. A test that passes on a later attempt is reported as flaky and does not
-   fail the run.
-4. With more than 10 tests failing twice, they are taken as broken: step 2
-   is skipped.
+3. A test that passes on a later attempt is reported as flaky and does not fail
+   the run.
+4. With more than 10 tests failing twice, they are taken as broken: step 2 is
+   skipped.
 
-`--retries 0` turns both steps off. Retries stop when the run is
-interrupted.
+`--retries 0` turns both steps off. Retries stop when the run is interrupted.
 
 ## Interrupts
 
@@ -79,17 +77,16 @@ interrupted.
 - Third: they get SIGKILL.
 - SIGTERM and SIGHUP to smartest count as the second step right away.
 
-A test that was stopped this way has no result and is not measured. The
-summary is always printed.
+A test that was stopped this way has no result and is not measured. The summary
+is always printed.
 
 ## Output
 
-One line per finished attempt, with the wall time and the name: `PASS`,
-`FAIL`, `RETRY`, `FLAKY`, `TIME` for a timeout, or `ABORT`. `--verbose`
-adds CPU use and peak memory. On a terminal there is a status line with
-progress, the number of running, failed and retrying tests, and the
-estimated time left. After the run come the output of each failed test,
-the flaky tests and a summary.
+One line per finished attempt, with the wall time and the name: `PASS`, `FAIL`,
+`RETRY`, `FLAKY`, `TIME` for a timeout, or `ABORT`. `--verbose` adds CPU use
+and peak memory. On a terminal there is a status line with progress, the number
+of running, failed and retrying tests, and the estimated time left. After the
+run come the output of each failed test, the flaky tests and a summary.
 
 ## Exit codes
 
