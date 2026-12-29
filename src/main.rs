@@ -1,6 +1,7 @@
 mod db;
 mod discover;
 mod sched;
+mod tree;
 mod ui;
 
 use anyhow::{Context, Result, bail};
