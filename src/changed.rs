@@ -1,6 +1,6 @@
 //! Testing only what changed: which test targets of a run can be skipped,
 //! because they passed on a state that their inputs have not changed since.
-//! See `docs/changed.md`.
+//! See `spec/selection.md`.
 
 use crate::baseline::{self, Baseline};
 use crate::db::{Context, Db};
@@ -25,6 +25,9 @@ pub enum Reason {
     Affected,
     /// This file changed, and it may matter to every target.
     Everything(String),
+    /// The nearest state in the history that it was tested on is one
+    /// that it failed on.
+    Failed,
     /// The run was told to test everything.
     Forced,
 }
@@ -53,6 +56,9 @@ pub struct Plan {
     pub skipped: BTreeMap<String, Baseline>,
     /// For every target of the plan.
     pub details: BTreeMap<String, Detail>,
+    /// The targets whose inputs are those of their baseline, with it.
+    /// They are skipped, unless the run tests everything.
+    unchanged: BTreeMap<String, Baseline>,
     /// The package of every target of the plan.
     pub packages: BTreeMap<String, String>,
     /// The inputs of the skipped targets as they are stored, to pass on.
@@ -159,18 +165,31 @@ impl Plan {
             bail!("git ignores {}", manifest.display());
         }
         let tested = db.tested(&context)?;
-        let passed: HashMap<String, HashSet<String>> = tested
+        let failed = db.failed(&context)?;
+        // The states with a result, a pass or a failure. For each target
+        // the nearest of them decides.
+        let mut results: HashMap<String, HashSet<String>> = tested
             .iter()
             .map(|(tree, targets)| (tree.clone(), targets.keys().cloned().collect()))
             .collect();
+        for (tree, targets) in &failed {
+            results.entry(tree.clone()).or_default().extend(targets.iter().cloned());
+        }
         // Also for the targets that are not selected: what they were built
         // from tells which files are theirs alone.
         let names: Vec<&str> = all.keys().map(String::as_str).collect();
-        let baselines = baseline::find(&repo, worktree, &passed, &names, baseline::LIMIT)?;
+        let baselines = baseline::find(&repo, worktree, &results, &names, baseline::LIMIT)?;
+        let failed_on = |target: &String, baseline: &Baseline| {
+            failed.get(&baseline.tree.to_string()).is_some_and(|targets| targets.contains(target))
+        };
         let mut cache = HashMap::new();
         let mut inputs: BTreeMap<&String, (Inputs, &String)> = BTreeMap::new();
         for (target, baseline) in &baselines {
-            let stored = &tested[&baseline.tree.to_string()][target];
+            // A tree has a pass or a failure for a target, not both.
+            let Some(stored) = tested.get(&baseline.tree.to_string()).and_then(|t| t.get(target))
+            else {
+                continue;
+            };
             if let Some(loaded) = load(db, stored, &mut cache)? {
                 inputs.insert(target, (loaded, stored));
             }
@@ -188,7 +207,17 @@ impl Plan {
         let mut changes: HashMap<gix::ObjectId, Vec<String>> = HashMap::new();
         let (mut run, mut skipped) = (BTreeMap::new(), BTreeMap::new());
         let (mut details, mut carried) = (BTreeMap::new(), BTreeMap::new());
+        let mut unchanged = BTreeMap::new();
         for (target, package) in &packages {
+            if let Some(baseline) = baselines.get(target).filter(|b| failed_on(target, b)) {
+                // It has not passed since: what changed does not matter.
+                details.insert(
+                    target.clone(),
+                    Detail { baseline: Some(*baseline), ..Default::default() },
+                );
+                run.insert(target.clone(), Reason::Failed);
+                continue;
+            }
             let (Some(baseline), Some((groups, stored))) =
                 (baselines.get(target), inputs.get(target))
             else {
@@ -256,6 +285,7 @@ impl Plan {
                 detail.changes = vec![(file.clone(), String::new())];
                 run.insert(target.clone(), Reason::Everything(file));
             } else if detail.changes.is_empty() {
+                unchanged.insert(target.clone(), *baseline);
                 skipped.insert(target.clone(), *baseline);
                 carried.insert(target.clone(), (*stored).clone());
             } else {
@@ -270,6 +300,7 @@ impl Plan {
             run,
             skipped,
             details,
+            unchanged,
             packages,
             carried,
             workspace,
@@ -327,12 +358,18 @@ impl Plan {
         Ok(())
     }
 
-    /// Forget that the targets in `failed` ever passed. A pass on an
-    /// older state would otherwise still count: the files may be the same
-    /// as on the state where it failed now.
-    pub fn forget<'a>(&self, db: &Db, failed: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    /// Remember that the targets in `failed` failed on the state the plan
+    /// was made for. A target that failed with the inputs it passed with
+    /// on its baseline contradicts that pass, and the failure counts: the
+    /// baseline is taken to have failed as well. Otherwise the next state
+    /// would find the baseline again, see no change, and skip the target.
+    pub fn failed<'a>(&self, db: &Db, failed: impl IntoIterator<Item = &'a str>) -> Result<()> {
+        let tree = self.tree.to_string();
         for target in failed {
-            db.forget_tested(&self.context, target)?;
+            db.record_failed(&self.context, &tree, target)?;
+            if let Some(baseline) = self.unchanged.get(target) {
+                db.record_failed(&self.context, &baseline.tree.to_string(), target)?;
+            }
         }
         Ok(())
     }
@@ -393,10 +430,15 @@ impl Plan {
         };
         let verdict = if self.run.contains_key(name) { "tested" } else { "skipped" };
         lines.push(format!("{name}: {verdict}"));
+        if self.run.get(name) == Some(&Reason::Failed) {
+            lines.push(format!("  failed on: {baseline}"));
+            lines.push("  it has not passed since, so it is tested whatever changed".to_string());
+            return Ok(lines.join("\n"));
+        }
         lines.push(format!("  baseline: {baseline}"));
         match self.run.get(name) {
             None => lines.push("  none of its inputs changed since".to_string()),
-            Some(Reason::Untested | Reason::Forced) => {}
+            Some(Reason::Untested | Reason::Forced | Reason::Failed) => {}
             Some(Reason::Everything(path)) => {
                 lines.push(format!("  changed since: {path}, which may matter to every target"));
             }
@@ -450,8 +492,11 @@ impl Plan {
             let more = self.run.len().saturating_sub(SHOWN);
             let more = if more > 0 { format!(" and {more} more") } else { String::new() };
             names.truncate(SHOWN);
+            let failed = self.run.values().filter(|reason| **reason == Reason::Failed).count();
+            let failed =
+                if failed > 0 { format!(", {failed} failed before") } else { String::new() };
             format!(
-                "Testing {} of {}: {}{more} ({} unchanged {since})",
+                "Testing {} of {}: {}{more} ({} unchanged {since}{failed})",
                 self.run.len(),
                 count(total),
                 names.join(", "),
@@ -995,8 +1040,16 @@ mod tests {
         assert!(format!("{:#}", error.err().unwrap()).contains("unknown key hashed"));
     }
 
+    /// Fail `targets` on the current state, as a run that tests
+    /// everything would.
+    fn fail(repo: &Repo, db: &Db, targets: &[&str]) {
+        let mut plan = plan(repo, db);
+        plan.run_all();
+        plan.failed(db, targets.iter().copied()).unwrap();
+    }
+
     #[test]
-    fn a_target_that_failed_is_tested_until_it_passes() {
+    fn a_failure_on_files_that_passed_before_counts() {
         let repo = workspace();
         let db = Db::in_memory().unwrap();
         // It passed on an older commit and on this one.
@@ -1006,15 +1059,88 @@ mod tests {
         pass_all(&repo, &db);
         assert_eq!(run(&plan(&repo, &db)), [""; 0]);
         // Then it fails on the same files.
-        plan(&repo, &db).forget(&db, ["core"]).unwrap();
+        fail(&repo, &db, &["core"]);
         let after = plan(&repo, &db);
         assert_eq!(run(&after), ["core"]);
-        assert_eq!(after.run["core"], Reason::Untested);
-        // Also after a change that is none to it, and until it passes.
+        assert_eq!(after.run["core"], Reason::Failed);
+        assert!(after.summary().ends_with("1 failed before)"), "{}", after.summary());
+        let explained = after.explain("core").unwrap();
+        assert!(explained.contains("failed on: the working tree as it is"), "{explained}");
+        // Also on the next state, where the commit it failed on is the
+        // nearest with a result: the pass further back does not count.
         repo.write("util/src/lib.rs", "pub fn changed() {}\n");
-        assert_eq!(run(&plan(&repo, &db)), ["core", "util"]);
-        assert!(plan(&repo, &db).record(&db, &passing(&["core"])).unwrap());
+        let both = plan(&repo, &db);
+        assert_eq!(run(&both), ["core", "util"]);
+        assert_eq!((&both.run["core"], &both.run["util"]), (&Reason::Failed, &Reason::Affected));
+        assert!(both.explain("core").unwrap().contains("(HEAD)"));
+        // Until it passes.
+        assert!(both.record(&db, &passing(&["core"])).unwrap());
         assert_eq!(run(&plan(&repo, &db)), ["util"]);
+    }
+
+    #[test]
+    fn a_failure_with_unchanged_inputs_also_counts_for_the_baseline() {
+        let repo = workspace();
+        let db = Db::in_memory().unwrap();
+        pass_all(&repo, &db);
+        // A state that is never committed: a change that is none to
+        // `core`, on which it fails all the same.
+        repo.write("util/src/lib.rs", "pub fn changed() {}\n");
+        fail(&repo, &db, &["core"]);
+        // Another such change. The state it failed on is not in the
+        // history, but the commit it had passed on is, as failed.
+        repo.write("util/src/lib.rs", "pub fn again() {}\n");
+        let plan = plan(&repo, &db);
+        assert_eq!(run(&plan), ["core", "util"]);
+        assert_eq!(plan.run["core"], Reason::Failed);
+    }
+
+    #[test]
+    fn undoing_a_change_that_broke_a_target_skips_it_again() {
+        let repo = workspace();
+        let db = Db::in_memory().unwrap();
+        pass_all(&repo, &db);
+        repo.write("core/src/lib.rs", "pub fn broken() {}\n");
+        assert_eq!(run(&plan(&repo, &db)), ["app", "app::api", "core"]);
+        fail(&repo, &db, &["core"]);
+        // Still broken after another change: its inputs differ from
+        // those it passed with.
+        repo.write("util/src/lib.rs", "pub fn changed() {}\n");
+        assert_eq!(plan(&repo, &db).run["core"], Reason::Affected);
+        repo.write("util/src/lib.rs", "pub fn f() {}\n");
+        // The failure is one of the broken state, not of this one.
+        repo.write("core/src/lib.rs", "pub fn f() {}\n");
+        assert_eq!(run(&plan(&repo, &db)), [""; 0]);
+    }
+
+    #[test]
+    fn a_failure_does_not_reach_a_branch_without_it() {
+        let repo = workspace();
+        let db = Db::in_memory().unwrap();
+        pass_all(&repo, &db);
+        repo.git(&["checkout", "--quiet", "-b", "broken"]);
+        repo.write("core/src/lib.rs", "pub fn broken() {}\n");
+        repo.commit();
+        fail(&repo, &db, &["core"]);
+        assert_eq!(plan(&repo, &db).run["core"], Reason::Failed);
+        // Back where it passed, and on a branch that goes on from there.
+        repo.git(&["checkout", "--quiet", "-"]);
+        assert_eq!(run(&plan(&repo, &db)), [""; 0]);
+        repo.git(&["checkout", "--quiet", "-b", "other"]);
+        repo.write("util/src/lib.rs", "pub fn changed() {}\n");
+        repo.commit();
+        assert_eq!(run(&plan(&repo, &db)), ["util"]);
+    }
+
+    #[test]
+    fn a_failure_counts_for_its_context_only() {
+        let repo = workspace();
+        let db = Db::in_memory().unwrap();
+        pass_all(&repo, &db);
+        fail(&repo, &db, &["core"]);
+        assert_eq!(run(&plan(&repo, &db)), ["core"]);
+        let release = Plan::new(Some(&repo.0.join("Cargo.toml")), "release", &[], &db).unwrap();
+        assert!(release.run.values().all(|reason| *reason == Reason::Untested));
     }
 
     #[test]

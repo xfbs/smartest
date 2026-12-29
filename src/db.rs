@@ -2,7 +2,7 @@
 
 use anyhow::{Context as _, Result};
 use rusqlite::{Connection, params};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 /// How many of the most recent passing runs an estimate is based on.
@@ -129,6 +129,21 @@ impl Db {
                 tested_at INTEGER NOT NULL DEFAULT (unixepoch()),
                 PRIMARY KEY (gitroot, cargoroot, profile, toolchain, target, env, tree, test_target)
             ) WITHOUT ROWID;
+            -- A row says: a test of the target failed on this tree. A tree
+            -- has a row here or in `tested` for a target, never in both:
+            -- the latest result counts. The time is for reports only.
+            CREATE TABLE IF NOT EXISTS failed (
+                gitroot TEXT NOT NULL,
+                cargoroot TEXT NOT NULL,
+                profile TEXT NOT NULL,
+                toolchain TEXT NOT NULL,
+                target TEXT NOT NULL,
+                env TEXT NOT NULL,
+                tree TEXT NOT NULL,
+                test_target TEXT NOT NULL,
+                failed_at INTEGER NOT NULL DEFAULT (unixepoch()),
+                PRIMARY KEY (gitroot, cargoroot, profile, toolchain, target, env, tree, test_target)
+            ) WITHOUT ROWID;
             -- Lists of files, by their hash. Many rows share a list.
             CREATE TABLE IF NOT EXISTS inputs (
                 hash TEXT PRIMARY KEY,
@@ -185,32 +200,75 @@ impl Db {
     /// this git directory, or in all of them. Returns the number of rows forgotten.
     pub fn clear_tests(&self, gitroot: Option<&str>) -> Result<usize> {
         Ok(match gitroot {
-            Some(gitroot) => self.0.execute("DELETE FROM tested WHERE gitroot = ?1", [gitroot])?,
-            None => self.0.execute("DELETE FROM tested", [])?,
+            Some(gitroot) => {
+                self.0.execute("DELETE FROM failed WHERE gitroot = ?1", [gitroot])?;
+                self.0.execute("DELETE FROM tested WHERE gitroot = ?1", [gitroot])?
+            }
+            None => {
+                self.0.execute("DELETE FROM failed", [])?;
+                self.0.execute("DELETE FROM tested", [])?
+            }
         })
     }
 
-    /// Forget every state that the target `test_target` passed on.
-    pub fn forget_tested(&self, context: &Context, test_target: &str) -> Result<usize> {
-        Ok(self.0.execute(
+    /// Record that a test of the target `test_target` failed on `tree`.
+    /// A pass on that tree does not count any more.
+    pub fn record_failed(&self, context: &Context, tree: &str, test_target: &str) -> Result<()> {
+        let key = params![
+            context.gitroot,
+            context.cargoroot,
+            context.profile,
+            context.toolchain,
+            context.target,
+            context.env,
+            tree,
+            test_target
+        ];
+        self.0.execute(
             "DELETE FROM tested
              WHERE gitroot = ?1 AND cargoroot = ?2 AND profile = ?3 AND toolchain = ?4
-               AND target = ?5 AND env = ?6 AND test_target = ?7",
+               AND target = ?5 AND env = ?6 AND tree = ?7 AND test_target = ?8",
+            key,
+        )?;
+        self.0.execute(
+            "INSERT INTO failed
+                (gitroot, cargoroot, profile, toolchain, target, env, tree, test_target)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT DO UPDATE SET failed_at = unixepoch()",
+            key,
+        )?;
+        Ok(())
+    }
+
+    /// The trees that targets failed on, by tree.
+    pub fn failed(&self, context: &Context) -> Result<HashMap<String, HashSet<String>>> {
+        let mut statement = self.0.prepare(
+            "SELECT tree, test_target FROM failed
+             WHERE gitroot = ?1 AND cargoroot = ?2 AND profile = ?3 AND toolchain = ?4
+               AND target = ?5 AND env = ?6",
+        )?;
+        let rows = statement.query_map(
             params![
                 context.gitroot,
                 context.cargoroot,
                 context.profile,
                 context.toolchain,
                 context.target,
-                context.env,
-                test_target
+                context.env
             ],
-        )?)
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?;
+        let mut trees: HashMap<String, HashSet<String>> = HashMap::new();
+        for row in rows {
+            let (tree, test_target) = row?;
+            trees.entry(tree).or_default().insert(test_target);
+        }
+        Ok(trees)
     }
 
     /// Record that all tests of the target `test_target` passed on `tree`,
     /// with `inputs` saying what it was built from. Doing so again only
-    /// renews the time.
+    /// renews the time. A failure on that tree does not count any more.
     pub fn record_tested(
         &self,
         context: &Context,
@@ -218,6 +276,21 @@ impl Db {
         test_target: &str,
         inputs: &str,
     ) -> Result<()> {
+        self.0.execute(
+            "DELETE FROM failed
+             WHERE gitroot = ?1 AND cargoroot = ?2 AND profile = ?3 AND toolchain = ?4
+               AND target = ?5 AND env = ?6 AND tree = ?7 AND test_target = ?8",
+            params![
+                context.gitroot,
+                context.cargoroot,
+                context.profile,
+                context.toolchain,
+                context.target,
+                context.env,
+                tree,
+                test_target
+            ],
+        )?;
         self.0.execute(
             "INSERT INTO tested
                 (gitroot, cargoroot, profile, toolchain, target, env, tree, test_target, inputs)

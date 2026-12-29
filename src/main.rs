@@ -139,7 +139,7 @@ struct RunArgs {
     #[arg(long)]
     release: bool,
     /// Test everything. By default, the targets that did not change since
-    /// their tests last passed are skipped, see docs/changed.md. A test
+    /// their tests last passed are skipped, see spec/selection.md. A test
     /// filter, --ignored and --include-ignored turn the skipping off as well.
     #[arg(long)]
     force_all: bool,
@@ -868,10 +868,10 @@ fn run(args: &RunArgs) -> Result<u8> {
         // A target that failed is tested until it passes again, also if
         // it passed on these very files before, and whatever kind of run
         // this is.
-        if let Err(error) = plan.forget(&db, failed.iter().copied())
+        if let Err(error) = plan.failed(&db, failed.iter().copied())
             && args.verbose
         {
-            eprintln!("Not forgetting what failed: {error:#}");
+            eprintln!("Not remembering what failed: {error:#}");
         }
         let mut passed =
             if complete && !interrupted { built(plan, &failed) } else { BTreeMap::new() };
