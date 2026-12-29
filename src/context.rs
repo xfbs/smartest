@@ -11,17 +11,40 @@ use std::process::Command;
 /// Variables that change what is built or how. Tests get them, and a
 /// result only counts for runs where they have the same values. A name
 /// may contain `*`, which stands for any number of characters.
-pub const DEFAULT_HASH: [&str; 5] = [
+pub const DEFAULT_HASH: [&str; 18] = [
     "RUSTFLAGS",
     "CARGO_ENCODED_RUSTFLAGS",
     "RUSTUP_TOOLCHAIN",
-    "CARGO_BUILD_TARGET",
+    "RUSTC_BOOTSTRAP",
+    "CARGO_BUILD_*",
     "CARGO_PROFILE_*",
+    "CARGO_TARGET_*",
+    // What build scripts compile C and C++ code with.
+    "CC",
+    "CXX",
+    "AR",
+    "CFLAGS",
+    "CXXFLAGS",
+    "LDFLAGS",
+    "CC_*",
+    "CXX_*",
+    "AR_*",
+    "CFLAGS_*",
+    "CXXFLAGS_*",
 ];
+
+/// Variables that match one of the patterns above, but only say where the
+/// build happens and how fast.
+const NOT_HASHED: [&str; 3] = ["CARGO_BUILD_JOBS", "CARGO_BUILD_TARGET_DIR", "CARGO_TARGET_DIR"];
+
+/// The version of the rules that decide what is tested. A result that was
+/// remembered under other rules does not count: it may be one that these
+/// rules would not have remembered.
+pub const RULES: u32 = 2;
 
 /// Variables that tests get, and that are taken not to change a result:
 /// where things are, who runs them, and how output looks.
-pub const DEFAULT_PASS: [&str; 36] = [
+pub const DEFAULT_PASS: [&str; 38] = [
     "PATH",
     "HOME",
     "USER",
@@ -48,6 +71,8 @@ pub const DEFAULT_PASS: [&str; 36] = [
     "CARGO",
     "CARGO_HOME",
     "CARGO_TARGET_DIR",
+    "CARGO_BUILD_TARGET_DIR",
+    "CARGO_BUILD_JOBS",
     "RUSTUP_HOME",
     "RUSTC",
     "RUSTC_WRAPPER",
@@ -131,9 +156,11 @@ pub fn env_hash<'a>(
             })
         })
         .collect();
+    selected.retain(|(name, _)| !NOT_HASHED.iter().any(|other| name == other));
     selected.sort();
     selected.dedup_by(|a, b| a.0 == b.0);
     let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+    hasher.update(format!("rules {RULES}\0").as_bytes());
     for (name, value) in selected {
         // A name has no `=` in it and a value no zero byte, so no two
         // environments give the same bytes.
@@ -235,6 +262,22 @@ mod tests {
         let hash = |vars: &[(&str, &str)]| filter.hash(env(vars)).unwrap();
         assert_eq!(hash(&[("PATH", "/bin")]), hash(&[("PATH", "/usr/bin"), ("OTHER", "x")]));
         assert_ne!(hash(&[("APP_MODE", "a")]), hash(&[("APP_MODE", "b")]));
+    }
+
+    #[test]
+    fn what_the_build_is_made_with_is_part_of_the_context() {
+        let base = hash(&[]);
+        for name in ["CFLAGS", "CC", "CXXFLAGS_x86_64_unknown_linux_gnu", "CARGO_BUILD_RUSTFLAGS"] {
+            assert_ne!(hash(&[(name, "x")]), base, "{name}");
+        }
+        // Where it is built and with how many jobs is not.
+        for name in ["CARGO_BUILD_JOBS", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CCACHE_DIR"]
+        {
+            assert_eq!(hash(&[(name, "x")]), base, "{name}");
+        }
+        // But tests get those.
+        let (kept, removed) = Env::default().filter(env(&[("CARGO_BUILD_JOBS", "4")]));
+        assert_eq!((kept.len(), removed.len()), (1, 0));
     }
 
     #[test]
