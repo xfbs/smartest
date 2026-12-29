@@ -15,7 +15,7 @@ use gix::objs::{Kind, Tree, WriteTo};
 use gix::status::{Submodule, UntrackedFiles, tree_index::TrackRenames};
 use gix::submodule::config::Ignore;
 use gix::{ObjectId, Repository};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -127,53 +127,89 @@ pub fn dirty(repo: &Repository) -> Result<Dirty> {
     Ok(dirty)
 }
 
+/// The changes below a directory, by name.
+type Changes = BTreeMap<BString, Dirty>;
+
+/// A directory: a stored tree, changes on top of it, or both. A tree
+/// without entries is not stored, so `None` stands for it.
+type Dir<'a> = (Option<ObjectId>, Option<&'a Changes>);
+
+/// An entry of a directory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Node<'a> {
+    /// A file, symlink or submodule.
+    Leaf {
+        mode: EntryMode,
+        id: ObjectId,
+    },
+    Dir(Dir<'a>),
+}
+
+/// The entries of a directory, with its changes applied one level deep:
+/// a directory with changes inside is returned as such.
+fn level<'a>(repo: &Repository, (tree, dirty): Dir<'a>) -> Result<BTreeMap<BString, Node<'a>>> {
+    let mut nodes = BTreeMap::new();
+    if let Some(id) = tree.filter(|id| !id.is_empty_tree()) {
+        for entry in repo.find_tree(id)?.decode()?.entries {
+            let node = if entry.mode.is_tree() {
+                Node::Dir((Some(entry.oid.into()), None))
+            } else {
+                Node::Leaf { mode: entry.mode, id: entry.oid.into() }
+            };
+            nodes.insert(BString::from(entry.filename), node);
+        }
+    }
+    for (name, change) in dirty.into_iter().flatten() {
+        match change {
+            Dirty::File { mode, id } => {
+                nodes.insert(name.clone(), Node::Leaf { mode: *mode, id: *id });
+            }
+            Dirty::Deleted => {
+                // A submodule is a directory in the working tree, which
+                // looks like nothing to us. Keep what is recorded.
+                let submodule =
+                    matches!(nodes.get(name), Some(Node::Leaf { mode, .. }) if mode.is_commit());
+                if !submodule {
+                    nodes.remove(name);
+                }
+            }
+            Dirty::Dir(children) => {
+                // Changes below something that was not a directory start from nothing.
+                let before = match nodes.get(name) {
+                    Some(Node::Dir((id, _))) => *id,
+                    _ => None,
+                };
+                nodes.insert(name.clone(), Node::Dir((before, Some(children))));
+            }
+        }
+    }
+    Ok(nodes)
+}
+
 /// The hash of `tree` with the changes in `dirty` applied. `None` stands
 /// for a tree without entries, which git does not store, both as `tree` and
 /// as the result.
 pub fn rebuild(
     repo: &Repository,
     tree: Option<ObjectId>,
-    dirty: &BTreeMap<BString, Dirty>,
+    dirty: &Changes,
 ) -> Result<Option<ObjectId>> {
     let tree = tree.filter(|id| !id.is_empty_tree());
     if dirty.is_empty() {
         return Ok(tree);
     }
-    let mut entries: Vec<Entry> = match tree {
-        Some(id) => Tree::from(repo.find_tree(id)?.decode()?).entries,
-        None => Vec::new(),
-    };
-    for (name, change) in dirty {
-        let position = entries.iter().position(|entry| entry.filename == *name);
-        let replacement = match change {
-            Dirty::File { mode, id } => Some((*mode, *id)),
-            Dirty::Deleted => {
-                // A submodule is a directory in the working tree, which
-                // looks like nothing to us. Keep what is recorded.
-                if position.is_some_and(|position| entries[position].mode.is_commit()) {
-                    continue;
-                }
-                None
-            }
-            Dirty::Dir(children) => {
-                // Changes below something that was not a directory start from nothing.
-                let before = position
-                    .map(|position| &entries[position])
-                    .filter(|entry| entry.mode.is_tree())
-                    .map(|entry| entry.oid);
-                rebuild(repo, before, children)?.map(|id| (EntryKind::Tree.into(), id))
+    let mut entries = Vec::new();
+    for (filename, node) in level(repo, (tree, Some(dirty)))? {
+        let (mode, oid) = match node {
+            Node::Leaf { mode, id } => (mode, Some(id)),
+            Node::Dir((id, None)) => (EntryKind::Tree.into(), id),
+            Node::Dir((id, Some(children))) => {
+                (EntryKind::Tree.into(), rebuild(repo, id, children)?)
             }
         };
-        match (position, replacement) {
-            (Some(position), Some((mode, oid))) => {
-                entries[position].mode = mode;
-                entries[position].oid = oid;
-            }
-            (Some(position), None) => {
-                entries.remove(position);
-            }
-            (None, Some((mode, oid))) => entries.push(Entry { mode, filename: name.clone(), oid }),
-            (None, None) => {}
+        // A directory with nothing left in it is not recorded.
+        if let Some(oid) = oid {
+            entries.push(Entry { mode, filename, oid });
         }
     }
     if entries.is_empty() {
@@ -184,6 +220,67 @@ pub fn rebuild(
     let mut content = Vec::new();
     Tree { entries }.write_to(&mut content)?;
     Ok(Some(gix::objs::compute_hash(repo.object_hash(), Kind::Tree, &content)?))
+}
+
+/// What `node` is as a file and as a directory, one of them at most.
+fn split<'a>(node: Option<&Node<'a>>) -> (Option<(EntryMode, ObjectId)>, Option<Dir<'a>>) {
+    match node.copied() {
+        Some(Node::Leaf { mode, id }) => (Some((mode, id)), None),
+        Some(Node::Dir(dir)) => (None, Some(dir)),
+        None => (None, None),
+    }
+}
+
+/// Add to `changed` the path of every file that differs between two directories.
+fn compare(
+    repo: &Repository,
+    old: Dir,
+    new: Dir,
+    prefix: &BString,
+    changed: &mut BTreeSet<BString>,
+) -> Result<()> {
+    // The same stored tree on both sides: nothing below it differs, and
+    // nothing below it is loaded.
+    if old.1.is_none() && new.1.is_none() && old.0 == new.0 {
+        return Ok(());
+    }
+    let old = level(repo, old)?;
+    let new = level(repo, new)?;
+    let names: BTreeSet<&BString> = old.keys().chain(new.keys()).collect();
+    for name in names {
+        let mut path = prefix.clone();
+        if !path.is_empty() {
+            path.push(b'/');
+        }
+        path.extend_from_slice(name);
+        // On each side there is a file, a directory or nothing.
+        let (old_file, old_dir) = split(old.get(name));
+        let (new_file, new_dir) = split(new.get(name));
+        if old_file != new_file {
+            changed.insert(path.clone());
+        }
+        if old_dir.is_some() || new_dir.is_some() {
+            let nothing = (None, None);
+            compare(repo, old_dir.unwrap_or(nothing), new_dir.unwrap_or(nothing), &path, changed)?;
+        }
+    }
+    Ok(())
+}
+
+/// The path of every file that differs between the tree `baseline` and the
+/// working tree, given as the tree of `HEAD` with `dirty` on top: changed,
+/// added or removed. Paths are from the root of the repository.
+pub fn changed(
+    repo: &Repository,
+    baseline: ObjectId,
+    head: ObjectId,
+    dirty: &Dirty,
+) -> Result<BTreeSet<BString>> {
+    let Dirty::Dir(dirty) = dirty else { unreachable!("the root is a directory") };
+    let mut changed = BTreeSet::new();
+    let new = (Some(head), Some(dirty).filter(|dirty| !dirty.is_empty()));
+    compare(repo, (Some(baseline), None), new, &BString::default(), &mut changed)?;
+    Ok(changed)
 }
 
 /// The tree hash of the working tree: the one that `git add --all` and a
@@ -592,5 +689,140 @@ pub(crate) mod tests {
         assert_eq!(one, other);
         let Dirty::Dir(children) = one else { unreachable!() };
         assert!(matches!(children.get(b"a".as_bstr()), Some(Dirty::Dir(_))));
+    }
+
+    /// What `changed` reports against the commit `baseline`.
+    fn changed_since(repo: &Repo, baseline: &str) -> Vec<String> {
+        let git = open(&repo.0).unwrap();
+        let baseline = ObjectId::from_hex(
+            repo.git(&["rev-parse", &format!("{baseline}^{{tree}}")]).as_bytes(),
+        );
+        let paths =
+            changed(&git, baseline.unwrap(), head_tree(&git).unwrap(), &dirty(&git).unwrap());
+        paths.unwrap().into_iter().map(|path| path.to_string()).collect()
+    }
+
+    /// What git reports between the commit `baseline` and the tree it
+    /// would record for the working tree.
+    fn git_changed_since(repo: &Repo, baseline: &str) -> Vec<String> {
+        let tree = repo.expected();
+        let output = repo.git(&["diff", "--name-only", "--no-renames", "-z", baseline, &tree]);
+        let mut paths: Vec<String> =
+            output.split('\0').filter(|path| !path.is_empty()).map(String::from).collect();
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn nothing_changed() {
+        let repo = Repo::with_files();
+        assert!(changed_since(&repo, "HEAD").is_empty());
+    }
+
+    #[test]
+    fn changes_in_the_working_tree() {
+        let repo = Repo::with_files();
+        repo.write("src/lib.rs", "pub fn changed() {}\n");
+        repo.write("src/nested/new.rs", "// new\n");
+        repo.write("docs/guide.md", "# Guide\n");
+        std::fs::remove_file(repo.0.join("tests/it.rs")).unwrap();
+        let expected = ["docs/guide.md", "src/lib.rs", "src/nested/new.rs", "tests/it.rs"];
+        assert_eq!(changed_since(&repo, "HEAD"), expected);
+        assert_eq!(changed_since(&repo, "HEAD"), git_changed_since(&repo, "HEAD"));
+    }
+
+    #[test]
+    fn changes_in_commits_since_the_baseline() {
+        let repo = Repo::with_files();
+        repo.write("src/lib.rs", "pub fn second() {}\n");
+        repo.write("src/added.rs", "// added\n");
+        repo.commit();
+        std::fs::remove_dir_all(repo.0.join("src/nested")).unwrap();
+        repo.commit();
+        let expected = ["src/added.rs", "src/lib.rs", "src/nested/deep/mod.rs"];
+        assert_eq!(changed_since(&repo, "HEAD~2"), expected);
+        assert_eq!(changed_since(&repo, "HEAD~1"), ["src/nested/deep/mod.rs"]);
+        assert!(changed_since(&repo, "HEAD").is_empty());
+    }
+
+    #[test]
+    fn commits_and_the_working_tree_together() {
+        let repo = Repo::with_files();
+        repo.write("src/lib.rs", "pub fn second() {}\n");
+        repo.write("tests/more.rs", "// more\n");
+        repo.commit();
+        repo.write("Cargo.toml", "[package]\nname = \"x\"\n");
+        repo.write("src/nested/deep/mod.rs", "// dirty\n");
+        std::fs::remove_file(repo.0.join("tests/more.rs")).unwrap();
+        let expected = ["Cargo.toml", "src/lib.rs", "src/nested/deep/mod.rs"];
+        assert_eq!(changed_since(&repo, "HEAD~1"), expected);
+        assert_eq!(changed_since(&repo, "HEAD~1"), git_changed_since(&repo, "HEAD~1"));
+    }
+
+    #[test]
+    fn a_change_that_is_undone_is_no_change() {
+        let repo = Repo::with_files();
+        repo.write("src/lib.rs", "pub fn second() {}\n");
+        repo.commit();
+        // Back to what the baseline has, without a commit.
+        repo.write("src/lib.rs", "pub fn one() {}\n");
+        assert!(changed_since(&repo, "HEAD~1").is_empty());
+        assert_eq!(changed_since(&repo, "HEAD"), ["src/lib.rs"]);
+    }
+
+    #[test]
+    fn a_mode_change_is_a_change() {
+        let repo = Repo::with_files();
+        repo.write("run.sh", "#!/bin/sh\n");
+        repo.commit();
+        let script = repo.0.join("run.sh");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(changed_since(&repo, "HEAD"), ["run.sh"]);
+    }
+
+    #[test]
+    fn file_and_directory_swap_places_between_trees() {
+        let repo = Repo::with_files();
+        std::fs::remove_file(repo.0.join("Cargo.toml")).unwrap();
+        repo.write("Cargo.toml/inner.txt", "inner\n");
+        std::fs::remove_dir_all(repo.0.join("src")).unwrap();
+        repo.write("src", "a file now\n");
+        let expected =
+            ["Cargo.toml", "Cargo.toml/inner.txt", "src", "src/lib.rs", "src/nested/deep/mod.rs"];
+        assert_eq!(changed_since(&repo, "HEAD"), expected);
+        // The same when the swap is committed and the baseline is older.
+        repo.commit();
+        assert_eq!(changed_since(&repo, "HEAD~1"), expected);
+        assert_eq!(changed_since(&repo, "HEAD~1"), git_changed_since(&repo, "HEAD~1"));
+    }
+
+    #[test]
+    fn everything_is_new_against_the_empty_tree() {
+        let repo = Repo::with_files();
+        repo.write("untracked.txt", "1\n");
+        let git = open(&repo.0).unwrap();
+        let empty = ObjectId::empty_tree(gix::hash::Kind::Sha1);
+        let paths = changed(&git, empty, head_tree(&git).unwrap(), &dirty(&git).unwrap()).unwrap();
+        let expected =
+            ["Cargo.toml", "src/lib.rs", "src/nested/deep/mod.rs", "tests/it.rs", "untracked.txt"];
+        assert_eq!(paths.into_iter().map(|path| path.to_string()).collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn changed_does_not_load_trees_that_are_the_same() {
+        let repo = Repo::with_files();
+        repo.write("src/lib.rs", "pub fn second() {}\n");
+        repo.commit();
+        // `tests` is the same tree in both commits. Without its object,
+        // comparing them still works.
+        let tests = repo.git(&["rev-parse", "HEAD:tests"]);
+        let object = repo.0.join(".git/objects").join(&tests[..2]).join(&tests[2..]);
+        std::fs::remove_file(object).unwrap();
+        // The status needs every tree, so leave it out: nothing is dirty.
+        let git = open(&repo.0).unwrap();
+        let baseline = ObjectId::from_hex(repo.git(&["rev-parse", "HEAD~1^{tree}"]).as_bytes());
+        let clean = Dirty::Dir(BTreeMap::new());
+        let paths = changed(&git, baseline.unwrap(), head_tree(&git).unwrap(), &clean).unwrap();
+        assert_eq!(paths.into_iter().collect::<Vec<_>>(), ["src/lib.rs"]);
     }
 }
