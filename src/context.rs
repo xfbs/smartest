@@ -83,12 +83,25 @@ pub fn toolchain(dir: &Path) -> Result<(String, String)> {
     parse_version(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// The context of a run in the workspace at `dir`, with the environment of this process.
-pub fn current(dir: &Path, profile: &str, env_patterns: &[&str]) -> Result<Context> {
+/// The path of `manifest` in the repository it is checked out in.
+pub fn cargoroot(repo: &gix::Repository, manifest: &Path) -> Result<String> {
+    let root = crate::tree::root(repo)?.canonicalize()?;
+    let manifest = manifest.canonicalize()?;
+    let path = manifest
+        .strip_prefix(&root)
+        .with_context(|| format!("{} is not in {}", manifest.display(), root.display()))?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// The context of a run in the cargo workspace with the root manifest
+/// `manifest`, with the environment of this process.
+pub fn current(manifest: &Path, profile: &str, env_patterns: &[&str]) -> Result<Context> {
+    let dir = manifest.parent().context("the manifest is in no directory")?;
     let repo = crate::tree::open(dir)?;
     let (toolchain, target) = toolchain(dir)?;
     Ok(Context {
         gitroot: crate::tree::gitroot(&repo)?.to_string_lossy().into_owned(),
+        cargoroot: cargoroot(&repo, manifest)?,
         profile: profile.to_string(),
         toolchain,
         target,
@@ -176,12 +189,21 @@ mod tests {
 
     #[test]
     fn context_of_this_repository() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let context = current(dir, "debug", &DEFAULT_ENV).unwrap();
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let context = current(&manifest, "debug", &DEFAULT_ENV).unwrap();
         assert!(context.gitroot.ends_with(".git"), "{}", context.gitroot);
+        assert_eq!(context.cargoroot, "Cargo.toml");
         assert_eq!(context.profile, "debug");
         assert!(context.toolchain.contains('('), "{}", context.toolchain);
         assert!(context.target.matches('-').count() >= 2, "{}", context.target);
         assert_eq!(context.env.len(), 40);
+    }
+
+    #[test]
+    fn a_workspace_below_the_root_of_the_repository() {
+        let repo = crate::tree::open(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/demo/Cargo.toml");
+        assert_eq!(cargoroot(&repo, &manifest).unwrap(), "fixtures/demo/Cargo.toml");
+        assert!(cargoroot(&repo, Path::new("/etc/hostname")).is_err());
     }
 }

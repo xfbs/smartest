@@ -43,6 +43,10 @@ pub struct Estimate {
 pub struct Context {
     /// The git directory that all worktrees of the repository share.
     pub gitroot: String,
+    /// The manifest of the cargo workspace, as its path in the repository.
+    /// It is the same in every worktree, and tells apart the workspaces of
+    /// a repository that has more than one.
+    pub cargoroot: String,
     pub profile: String,
     /// Version and commit of the compiler.
     pub toolchain: String,
@@ -105,6 +109,7 @@ impl Db {
             -- time is for cleaning up only, nothing is selected by it.
             CREATE TABLE IF NOT EXISTS tested (
                 gitroot TEXT NOT NULL,
+                cargoroot TEXT NOT NULL,
                 profile TEXT NOT NULL,
                 toolchain TEXT NOT NULL,
                 target TEXT NOT NULL,
@@ -112,7 +117,7 @@ impl Db {
                 tree TEXT NOT NULL,
                 package TEXT NOT NULL,
                 tested_at INTEGER NOT NULL DEFAULT (unixepoch()),
-                PRIMARY KEY (gitroot, profile, toolchain, target, env, tree, package)
+                PRIMARY KEY (gitroot, cargoroot, profile, toolchain, target, env, tree, package)
             ) WITHOUT ROWID;",
         )?;
         // Databases from before retries don't have this column.
@@ -146,11 +151,12 @@ impl Db {
     #[allow(dead_code)] // Not wired into the runner yet.
     pub fn record_tested(&self, context: &Context, tree: &str, package: &str) -> Result<()> {
         self.0.execute(
-            "INSERT INTO tested (gitroot, profile, toolchain, target, env, tree, package)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO tested (gitroot, cargoroot, profile, toolchain, target, env, tree, package)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT DO UPDATE SET tested_at = unixepoch()",
             params![
                 context.gitroot,
+                context.cargoroot,
                 context.profile,
                 context.toolchain,
                 context.target,
@@ -168,11 +174,13 @@ impl Db {
     pub fn tested(&self, context: &Context) -> Result<HashMap<String, HashSet<String>>> {
         let mut statement = self.0.prepare(
             "SELECT tree, package FROM tested
-             WHERE gitroot = ?1 AND profile = ?2 AND toolchain = ?3 AND target = ?4 AND env = ?5",
+             WHERE gitroot = ?1 AND cargoroot = ?2 AND profile = ?3 AND toolchain = ?4
+               AND target = ?5 AND env = ?6",
         )?;
         let rows = statement.query_map(
             params![
                 context.gitroot,
+                context.cargoroot,
                 context.profile,
                 context.toolchain,
                 context.target,
@@ -247,6 +255,7 @@ mod tests {
     fn context() -> Context {
         Context {
             gitroot: "/home/me/project/.git".into(),
+            cargoroot: "Cargo.toml".into(),
             profile: "debug".into(),
             toolchain: "1.90.0 (abcdef)".into(),
             target: "x86_64-unknown-linux-gnu".into(),
@@ -282,6 +291,7 @@ mod tests {
         db.record_tested(&context(), TREE_A, "core").unwrap();
         let others = [
             Context { gitroot: "/home/me/other/.git".into(), ..context() },
+            Context { cargoroot: "tools/Cargo.toml".into(), ..context() },
             Context { profile: "release".into(), ..context() },
             Context { toolchain: "1.91.0 (012345)".into(), ..context() },
             Context { target: "aarch64-unknown-linux-gnu".into(), ..context() },
@@ -325,6 +335,6 @@ mod tests {
             )
             .unwrap();
         assert!(!key.contains("tested_at"), "{key}");
-        assert_eq!(key.split(',').count(), 7);
+        assert_eq!(key.split(',').count(), 8);
     }
 }

@@ -474,6 +474,13 @@ mod tests {
         repo.git(&["worktree", "add", "--quiet", other.to_str().unwrap()]);
         let main = gitroot(&open(&repo.0).unwrap()).unwrap();
         let linked = gitroot(&open(&other.join("src")).unwrap()).unwrap();
+        // The path of a file in the repository is the same in both.
+        let manifest = |root: &Path| {
+            let repo = open(root).unwrap();
+            crate::context::cargoroot(&repo, &root.join("Cargo.toml")).unwrap()
+        };
+        assert_eq!(manifest(&repo.0), "Cargo.toml");
+        assert_eq!(manifest(&other), "Cargo.toml");
         std::fs::remove_dir_all(&other).unwrap();
         assert_eq!(main, linked);
         assert_eq!(main, repo.0.join(".git").canonicalize().unwrap());
