@@ -66,7 +66,7 @@ impl Workspace {
     }
 
     /// The package that `path` belongs to: the one with the closest directory above it.
-    fn owner(&self, path: &[u8]) -> Option<&str> {
+    pub fn owner(&self, path: &[u8]) -> Option<&str> {
         self.packages
             .iter()
             .filter(|(_, package)| within(path, &package.dir))
@@ -109,6 +109,30 @@ impl Workspace {
             }
             affected.extend(more);
         }
+    }
+
+    /// The shortest way from `from` to one of `targets` along dependencies,
+    /// both ends included. Just `from` if it is one of them.
+    pub fn route(&self, from: &str, targets: &BTreeSet<String>) -> Option<Vec<String>> {
+        let mut routes = vec![vec![from.to_string()]];
+        let mut seen = BTreeSet::from([from.to_string()]);
+        while !routes.is_empty() {
+            let mut next = Vec::new();
+            for route in routes {
+                let last = route.last().expect("a route has a start");
+                if targets.contains(last) {
+                    return Some(route);
+                }
+                for dependency in self.packages.get(last).into_iter().flat_map(|p| &p.dependencies)
+                {
+                    if seen.insert(dependency.clone()) {
+                        next.push(route.iter().cloned().chain([dependency.clone()]).collect());
+                    }
+                }
+            }
+            routes = next;
+        }
+        None
     }
 
     /// The names of the members of the workspace.
@@ -340,6 +364,26 @@ mod tests {
             workspace.affected(&set(&["core", "util"])),
             set(&["core", "util", "app", "cli"])
         );
+    }
+
+    #[test]
+    fn route_is_the_shortest_way_along_dependencies() {
+        let workspace = layered();
+        let route = |from: &str, targets: &[&str]| workspace.route(from, &set(targets));
+        assert_eq!(route("core", &["core"]), Some(vec!["core".to_string()]));
+        assert_eq!(route("cli", &["core"]), Some(vec!["cli".into(), "app".into(), "core".into()]));
+        assert_eq!(route("cli", &["core", "app"]), Some(vec!["cli".into(), "app".into()]));
+        assert_eq!(route("core", &["cli"]), None);
+        assert_eq!(route("util", &[]), None);
+        // A cycle does not keep it going forever.
+        let cyclic = workspace_of(&[("a", &["b"]), ("b", &["a"]), ("c", &[])]);
+        assert_eq!(cyclic.route("a", &set(&["c"])), None);
+    }
+
+    fn workspace_of(packages: &[(&str, &[&str])]) -> Workspace {
+        let packages: Vec<(&str, &str, &[&str])> =
+            packages.iter().map(|(name, dependencies)| (*name, *name, *dependencies)).collect();
+        workspace("", &packages)
     }
 
     #[test]

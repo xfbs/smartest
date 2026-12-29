@@ -84,6 +84,31 @@ struct Cli {
 enum Command {
     /// Build and run tests (the default when no subcommand is given)
     Run(RunArgs),
+    /// Say why a package is tested or skipped
+    Explain(ExplainArgs),
+    /// Manage what smartest remembers between runs
+    Cache {
+        #[command(subcommand)]
+        action: CacheAction,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum CacheAction {
+    /// Forget how long tests take and how much CPU and memory they use
+    ClearTiming,
+    /// Forget which packages passed on which state, so that all are tested again
+    ClearTests,
+}
+
+#[derive(clap::Args)]
+struct ExplainArgs {
+    /// Name of a package in the workspace
+    package: String,
+    #[arg(long)]
+    manifest_path: Option<PathBuf>,
+    #[arg(long)]
+    release: bool,
 }
 
 #[derive(clap::Args)]
@@ -97,10 +122,11 @@ struct RunArgs {
     packages: Vec<String>,
     #[arg(long)]
     release: bool,
-    /// Skip the packages that did not change since their tests last passed
-    /// on a state in the git history. See docs/changed.md
+    /// Test all packages. By default, the packages that did not change since
+    /// their tests last passed are skipped, see docs/changed.md. A test
+    /// filter, --ignored and --include-ignored turn the skipping off as well.
     #[arg(long)]
-    changed: bool,
+    force_all: bool,
     /// Run only the tests marked `#[ignore]`
     #[arg(long)]
     ignored: bool,
@@ -212,17 +238,35 @@ fn main() -> ExitCode {
         args.remove(1);
     }
     let cli = Cli::parse_from(args);
-    let args = match cli.command {
-        Some(Command::Run(args)) => args,
-        None => cli.run,
+    let result = match cli.command {
+        Some(Command::Run(args)) => run(&args),
+        Some(Command::Explain(args)) => explain(&args),
+        Some(Command::Cache { action }) => cache(&action),
+        None => run(&cli.run),
     };
-    match run(&args) {
+    match result {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             eprintln!("error: {error:#}");
             ExitCode::from(2)
         }
     }
+}
+
+fn explain(args: &ExplainArgs) -> Result<u8> {
+    let profile = if args.release { "release" } else { "dev" };
+    let plan = Plan::new(args.manifest_path.as_deref(), profile, &[], &Db::open()?)?;
+    println!("{}", plan.explain(&args.package)?);
+    Ok(0)
+}
+
+fn cache(action: &CacheAction) -> Result<u8> {
+    let db = Db::open()?;
+    match action {
+        CacheAction::ClearTiming => println!("Forgot {} test runs", db.clear_timing()?),
+        CacheAction::ClearTests => println!("Forgot {} tested states", db.clear_tests()?),
+    }
+    Ok(0)
 }
 
 fn mem_available_kb() -> Result<u64> {
@@ -304,21 +348,25 @@ fn seconds(duration: f64) -> String {
 fn run(args: &RunArgs) -> Result<u8> {
     let profile = if args.release { "release" } else { "dev" };
     let db = Db::open()?;
-    // Every run takes part in the bookkeeping, so that there is something
-    // to compare with once `--changed` is used.
+    // Every run takes part in the bookkeeping, also when it skips nothing.
+    // Results only count for a package when all of its tests ran.
+    let complete = args.filters.is_empty() && !args.ignored;
+    // A package that passed says nothing about its ignored tests, and
+    // whoever names a test wants to see it run.
+    let skipping = !args.force_all && complete && !args.include_ignored;
     let manifest = args.manifest_path.as_deref();
     let mut plan = match Plan::new(manifest, profile, &args.packages, &db) {
         Ok(plan) => Some(plan),
         Err(error) => {
-            if args.changed {
-                eprintln!("Testing everything: cannot tell what changed ({error:#})");
+            if skipping {
+                eprintln!("Testing everything, as there is no telling what changed: {error:#}");
             }
             None
         }
     };
     let mut packages = args.packages.clone();
     if let Some(plan) = &mut plan {
-        if !args.changed {
+        if !skipping {
             plan.run_all();
         } else {
             eprintln!("{}", plan.summary());
@@ -331,8 +379,6 @@ fn run(args: &RunArgs) -> Result<u8> {
             }
         }
     }
-    // Results only count for a package when all of its tests ran.
-    let complete = args.filters.is_empty() && !args.ignored;
     let opts = CargoOpts {
         manifest_path: args.manifest_path.as_ref(),
         packages: &packages,
@@ -355,7 +401,7 @@ fn run(args: &RunArgs) -> Result<u8> {
     };
     if tests.is_empty() {
         // Changed packages without tests have nothing that could fail.
-        if let Some(plan) = plan.as_ref().filter(|_| args.changed && complete) {
+        if let Some(plan) = plan.as_ref().filter(|_| skipping) {
             plan.record(&db, &plan.run.keys().cloned().collect())?;
             eprintln!("No tests in the packages that changed{skipped_note}");
             return Ok(0);

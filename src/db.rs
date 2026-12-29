@@ -146,6 +146,16 @@ impl Db {
         Ok(())
     }
 
+    /// Forget how long tests take and what they use. Returns the number of runs forgotten.
+    pub fn clear_timing(&self) -> Result<usize> {
+        Ok(self.0.execute("DELETE FROM runs", [])?)
+    }
+
+    /// Forget which packages passed on which tree. Returns the number of rows forgotten.
+    pub fn clear_tests(&self) -> Result<usize> {
+        Ok(self.0.execute("DELETE FROM tested", [])?)
+    }
+
     /// Record that all tests of `package` passed on `tree`. Doing so again
     /// only renews the time.
     pub fn record_tested(&self, context: &Context, tree: &str, package: &str) -> Result<()> {
@@ -320,6 +330,34 @@ mod tests {
             .unwrap();
         assert_eq!(count, 1);
         assert!(time > 1);
+    }
+
+    #[test]
+    fn clearing_tests_leaves_the_timing_alone_and_the_other_way_around() {
+        let db = Db::in_memory().unwrap();
+        let record = Record {
+            binary: "core",
+            test: "works",
+            profile: "dev",
+            passed: true,
+            wall_us: 1000,
+            cpu_us: 500,
+            max_rss_kb: 2048,
+            concurrent: 1,
+            attempt: 1,
+        };
+        db.record(&record).unwrap();
+        db.record_tested(&context(), TREE_A, "core").unwrap();
+        db.record_tested(&context(), TREE_B, "core").unwrap();
+
+        assert_eq!(db.clear_tests().unwrap(), 2);
+        assert!(db.tested(&context()).unwrap().is_empty());
+        assert_eq!(db.estimates("dev").unwrap().len(), 1);
+
+        db.record_tested(&context(), TREE_A, "core").unwrap();
+        assert_eq!(db.clear_timing().unwrap(), 1);
+        assert!(db.estimates("dev").unwrap().is_empty());
+        assert_eq!(db.tested(&context()).unwrap().len(), 1);
     }
 
     #[test]

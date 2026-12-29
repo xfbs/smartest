@@ -1,7 +1,11 @@
 # Testing only what changed
 
-`cargo smartest --changed` skips the packages that did not change since
-their tests last passed.
+`cargo smartest` skips the packages that did not change since their tests
+last passed.
+
+    cargo smartest --force-all         test all packages
+    cargo smartest explain <package>   say why a package is tested or skipped
+    cargo smartest cache clear-tests   forget what passed, for all projects
 
 ## The idea
 
@@ -30,7 +34,7 @@ One row per package that passed:
 A row only counts for a run where everything but `tree` is the same. The
 time of the run is stored too, but nothing depends on it.
 
-Every run writes rows, with or without `--changed`. A run writes none for
+Every run writes rows, also one that skips nothing. A run writes none for
 the packages it tested if it had a test filter, used `--ignored`, or was
 interrupted, and none at all if files changed while it ran.
 
@@ -74,11 +78,18 @@ working tree.
 A package that is skipped is remembered as passed on the new state, so the
 baseline moves forward.
 
-## When it does not apply
+## When nothing is skipped
 
-smartest tests everything, and says why, if the workspace is not in a git
-repository, if git ignores it, or if `-p` is given something other than
-the name of a workspace member.
+- With `--force-all`.
+- With a test filter: whoever names a test wants to see it run.
+- With `--ignored` or `--include-ignored`: a package that passed says
+  nothing about its ignored tests.
+- If the workspace is not in a git repository, if git ignores it, or if
+  `-p` is given something other than the name of a workspace member.
+  smartest says so.
+
+`-p` narrows the run down to some packages. Those are skipped like any
+other if they did not change.
 
 ## Limits
 

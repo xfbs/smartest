@@ -20,6 +20,20 @@ pub enum Reason {
     Affected,
     /// This file changed, and it may matter to every package.
     Everything(String),
+    /// The run was told to test everything.
+    Forced,
+}
+
+/// What is behind the decision on a package, for `explain`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Detail {
+    /// The state it last passed on, if there is one in the history.
+    pub baseline: Option<Baseline>,
+    /// The files that changed since and make it run, each with the package
+    /// the file belongs to.
+    pub files: Vec<(String, String)>,
+    /// From the package along its dependencies to one that changed.
+    pub route: Vec<String>,
 }
 
 /// What a run has to test and what it can skip.
@@ -33,6 +47,8 @@ pub struct Plan {
     pub run: BTreeMap<String, Reason>,
     /// The packages that did not change since they passed on the baseline.
     pub skipped: BTreeMap<String, Baseline>,
+    /// For every package of the plan.
+    pub details: BTreeMap<String, Detail>,
 }
 
 /// The hash of the working tree of `repo`.
@@ -82,48 +98,113 @@ impl Plan {
         let baselines = baseline::find(&repo, worktree, &tested, &names, baseline::LIMIT)?;
 
         // What changed since a baseline is the same for every package with that baseline.
-        let mut modified: HashMap<gix::ObjectId, Modified> = HashMap::new();
+        type Changes = (Vec<String>, Modified, BTreeSet<String>);
+        let mut changes: HashMap<gix::ObjectId, Changes> = HashMap::new();
         let (mut run, mut skipped) = (BTreeMap::new(), BTreeMap::new());
+        let mut details = BTreeMap::new();
         for package in scope {
             let Some(baseline) = baselines.get(&package) else {
+                details.insert(package.clone(), Detail::default());
                 run.insert(package, Reason::Untested);
                 continue;
             };
+            let mut detail = Detail { baseline: Some(*baseline), ..Default::default() };
             // It passed on exactly this state. That tree may not be stored
             // anywhere, and there is nothing to compare.
             if baseline.tree == worktree {
+                details.insert(package.clone(), detail);
                 skipped.insert(package, *baseline);
                 continue;
             }
-            let modified = match modified.entry(baseline.tree) {
+            let (files, modified, affected) = match changes.entry(baseline.tree) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
                     let changed = tree::changed(&repo, baseline.tree, head, &dirty)?;
-                    let paths = changed.iter().map(|path| path.as_slice());
-                    entry.insert(workspace.modified(paths))
+                    let modified = workspace.modified(changed.iter().map(|path| path.as_slice()));
+                    let affected = match &modified {
+                        Modified::Packages(packages) => workspace.affected(packages),
+                        Modified::Everything(_) => BTreeSet::new(),
+                    };
+                    let files = changed.iter().map(|path| path.to_string()).collect();
+                    entry.insert((files, modified, affected))
                 }
             };
             match modified {
                 Modified::Everything(path) => {
-                    run.insert(package, Reason::Everything(path.clone()));
+                    detail.files.push((path.clone(), String::new()));
+                    run.insert(package.clone(), Reason::Everything(path.clone()));
+                }
+                Modified::Packages(_) if !affected.contains(&package) => {
+                    skipped.insert(package.clone(), *baseline);
                 }
                 Modified::Packages(packages) => {
-                    if workspace.affected(packages).contains(&package) {
-                        run.insert(package, Reason::Affected);
-                    } else {
-                        skipped.insert(package, *baseline);
+                    // The changed files of the packages that it depends on,
+                    // and of itself.
+                    let reaches = |name: &String| {
+                        workspace.route(&package, &BTreeSet::from([name.clone()])).is_some()
+                    };
+                    let reached: BTreeSet<&str> =
+                        packages.iter().filter(|name| reaches(name)).map(String::as_str).collect();
+                    for file in files.iter() {
+                        let owner = workspace.owner(file.as_bytes()).unwrap_or_default();
+                        if reached.contains(owner) {
+                            detail.files.push((file.clone(), owner.to_string()));
+                        }
                     }
+                    detail.route = workspace.route(&package, packages).unwrap_or_default();
+                    run.insert(package.clone(), Reason::Affected);
                 }
             }
+            details.insert(package, detail);
         }
-        Ok(Plan { manifest, context, tree: worktree, run, skipped })
+        Ok(Plan { manifest, context, tree: worktree, run, skipped, details })
     }
 
     /// Don't skip anything: for a run that tests all packages anyway.
     pub fn run_all(&mut self) {
         for (package, _) in std::mem::take(&mut self.skipped) {
-            self.run.insert(package, Reason::Affected);
+            self.run.insert(package, Reason::Forced);
         }
+    }
+
+    /// Why `package` is tested or skipped, in a few lines.
+    pub fn explain(&self, package: &str) -> Result<String> {
+        let Some(detail) = self.details.get(package) else {
+            bail!("{package} is not the name of a package in the workspace");
+        };
+        let mut lines = Vec::new();
+        let baseline = match detail.baseline {
+            None => "none: it did not pass on any state in the history".to_string(),
+            Some(Baseline { commit: None, .. }) => "the working tree as it is".to_string(),
+            Some(Baseline { commit: Some(commit), distance, .. }) => {
+                let back = match distance {
+                    0 => "HEAD".to_string(),
+                    1 => "1 commit back".to_string(),
+                    count => format!("{count} commits back"),
+                };
+                format!("{} ({back})", commit.to_hex_with_len(7))
+            }
+        };
+        let verdict = if self.run.contains_key(package) { "tested" } else { "skipped" };
+        lines.push(format!("{package}: {verdict}"));
+        lines.push(format!("  baseline: {baseline}"));
+        match self.run.get(package) {
+            None => lines.push("  nothing that it depends on changed since".to_string()),
+            Some(Reason::Untested | Reason::Forced) => {}
+            Some(Reason::Everything(path)) => {
+                lines.push(format!("  changed since: {path}, which may matter to every package"));
+            }
+            Some(Reason::Affected) => {
+                lines.push("  changed since:".to_string());
+                for (file, owner) in &detail.files {
+                    lines.push(format!("    {file} ({owner})"));
+                }
+                if detail.route.len() > 1 {
+                    lines.push(format!("  depends on: {}", detail.route.join(" -> ")));
+                }
+            }
+        }
+        Ok(lines.join("\n"))
     }
 
     /// Remember that `passed` passed their tests, and that the skipped
@@ -158,8 +239,8 @@ impl Plan {
             commits.dedup();
             match commits.as_slice() {
                 [Some(commit)] => format!("since {}", commit.to_hex_with_len(7)),
-                [None] => "since they were tested".to_string(),
-                _ => "since they were tested, on different commits".to_string(),
+                [None] => "since the last run".to_string(),
+                _ => "since their last tested states".to_string(),
             }
         };
         let everything = self.run.values().find_map(|reason| match reason {
@@ -281,7 +362,7 @@ mod tests {
         let plan = plan(&repo, &db);
         assert!(plan.run.is_empty());
         assert_eq!(skipped(&plan), ["app", "core", "util"]);
-        assert_eq!(plan.summary(), "Nothing to test: 3 packages unchanged since they were tested");
+        assert_eq!(plan.summary(), "Nothing to test: 3 packages unchanged since the last run");
     }
 
     #[test]
@@ -392,7 +473,7 @@ mod tests {
         let all = plan(&repo, &db);
         assert_eq!(run(&all), ["app", "core"]);
         assert_eq!(skipped(&all), ["util"]);
-        let line = "Testing 2 of 3 packages: app, core (1 unchanged since they were tested)";
+        let line = "Testing 2 of 3 packages: app, core (1 unchanged since the last run)";
         assert_eq!(all.summary(), line);
     }
 
@@ -435,6 +516,60 @@ mod tests {
         let db = Db::in_memory().unwrap();
         let error = Plan::new(Some(&repo.0.join("Cargo.toml")), "dev", &[], &db).err().unwrap();
         assert!(error.to_string().contains("git ignores"), "{error}");
+    }
+
+    #[test]
+    fn explain_says_why() {
+        let repo = workspace();
+        let db = Db::in_memory().unwrap();
+        assert_eq!(
+            plan(&repo, &db).explain("app").unwrap(),
+            "app: tested\n  baseline: none: it did not pass on any state in the history"
+        );
+        pass_all(&repo, &db);
+        let head = repo.git(&["rev-parse", "--short=7", "HEAD"]);
+        assert_eq!(
+            plan(&repo, &db).explain("app").unwrap(),
+            "app: skipped\n  baseline: the working tree as it is\n  nothing that it depends on changed since"
+        );
+
+        repo.write("core/src/lib.rs", "pub fn changed() {}\n");
+        repo.write("core/src/more.rs", "// more\n");
+        repo.write("util/src/lib.rs", "pub fn changed() {}\n");
+        let changed = plan(&repo, &db);
+        assert_eq!(
+            changed.explain("app").unwrap(),
+            format!(
+                "app: tested\n  baseline: {head} (HEAD)\n  changed since:\n    core/src/lib.rs (core)\n    core/src/more.rs (core)\n  depends on: app -> core"
+            )
+        );
+        assert_eq!(
+            changed.explain("core").unwrap(),
+            format!(
+                "core: tested\n  baseline: {head} (HEAD)\n  changed since:\n    core/src/lib.rs (core)\n    core/src/more.rs (core)"
+            )
+        );
+        assert!(changed.explain("nope").is_err());
+
+        repo.commit();
+        repo.write("README.md", "hello\n");
+        assert_eq!(
+            plan(&repo, &db).explain("util").unwrap(),
+            format!(
+                "util: tested\n  baseline: {head} (1 commit back)\n  changed since: README.md, which may matter to every package"
+            )
+        );
+    }
+
+    #[test]
+    fn one_package_reads_right() {
+        let repo = workspace();
+        let db = Db::in_memory().unwrap();
+        let only = plan_for(&repo, &db, &["util"]);
+        assert_eq!(only.summary(), "Testing the package: none passed on a state in the history");
+        assert!(only.record(&db, &set(&["util"])).unwrap());
+        let again = plan_for(&repo, &db, &["util"]);
+        assert_eq!(again.summary(), "Nothing to test: 1 package unchanged since the last run");
     }
 
     #[test]
