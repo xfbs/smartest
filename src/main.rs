@@ -2,6 +2,7 @@ mod baseline;
 mod context;
 mod db;
 mod discover;
+mod impact;
 mod sched;
 mod tree;
 mod ui;
