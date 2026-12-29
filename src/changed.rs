@@ -6,7 +6,7 @@ use crate::baseline::{self, Baseline};
 use crate::db::{Context, Db};
 use crate::discover::Build;
 use crate::impact::Workspace;
-use crate::inputs::{self, Inputs, Roots, Units};
+use crate::inputs::{self, Inputs, LOCK, Roots, Units};
 use crate::{context, impact, trace, tree};
 use anyhow::{Context as _, Result, bail};
 use std::collections::hash_map::Entry;
@@ -209,6 +209,11 @@ impl Plan {
                 };
                 let closure = workspace.closure(package);
                 for file in changed.iter() {
+                    // What the lock file means to this target is known,
+                    // and compared below.
+                    if workspace.is_lock(file.as_bytes()) && groups.contains_key(LOCK) {
+                        continue;
+                    }
                     if workspace.is_global(file.as_bytes()) {
                         everything = Some(file.clone());
                         break;
@@ -233,6 +238,13 @@ impl Plan {
                         }
                     }
                 }
+            }
+            // Also without a change to the lock file: git may ignore it.
+            let resolution = workspace.packages.get(package).and_then(|p| p.resolution.as_ref());
+            if let Some(stored) = groups.get(LOCK)
+                && stored.iter().next() != resolution
+            {
+                detail.changes.push(("Cargo.lock".to_string(), "dependencies".to_string()));
             }
             for (group, files) in groups {
                 for name in inputs::changed_env(files) {
@@ -758,7 +770,10 @@ mod tests {
         assert_eq!(inputs.keys().map(String::as_str).collect::<Vec<_>>(), ALL);
 
         let core = &inputs["core"];
-        assert_eq!(core.keys().map(String::as_str).collect::<Vec<_>>(), ["own", "package:core"]);
+        assert_eq!(
+            core.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["lock", "own", "package:core"]
+        );
         assert_eq!(core["own"], group(&["core/data.txt", "core/src/lib.rs"]));
         assert_eq!(
             core["package:core"],
@@ -773,7 +788,7 @@ mod tests {
         let api = &inputs["app::api"];
         assert_eq!(
             api.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["lib:app", "lib:core", "own", "package:app", "package:core"]
+            ["lib:app", "lib:core", "lock", "own", "package:app", "package:core"]
         );
         assert_eq!(api["own"], group(&["app/tests/api.rs", "app/tests/common/mod.rs"]));
         assert_eq!(api["lib:app"], group(&["app/src/lib.rs"]));
@@ -861,6 +876,84 @@ mod tests {
         assert!(plan(&repo, &db).record(&db, &passed).unwrap());
         repo.write("core/build.rs", "fn main() {}\n");
         assert_eq!(run(&plan(&repo, &db)), ["app", "app::api", "core"]);
+    }
+
+    /// A workspace whose lock file is not ignored, where everything
+    /// passed. With `resolved`, it is known what the lock file means to
+    /// each target.
+    fn locked(resolved: bool) -> (Repo, Db) {
+        let repo = workspace();
+        repo.write(".gitignore", "target/\n");
+        repo.commit();
+        let db = Db::in_memory().unwrap();
+        // Making a plan writes the lock file.
+        let first = plan(&repo, &db);
+        let mut passed = passing(&ALL);
+        for (target, inputs) in &mut passed {
+            inputs.insert(READ.to_string(), group(&[]));
+            let resolution = first.workspace.packages[&first.packages[target]].resolution.clone();
+            if resolved {
+                inputs.insert(LOCK.to_string(), BTreeSet::from([resolution.unwrap()]));
+            }
+        }
+        assert!(plan(&repo, &db).record(&db, &passed).unwrap());
+        repo.commit();
+        (repo, db)
+    }
+
+    /// Change the lock file in a way that cargo leaves alone, and that
+    /// does not change what anything resolves to.
+    fn rewrite_lock(repo: &Repo) {
+        let lock = std::fs::read_to_string(repo.0.join("Cargo.lock")).unwrap();
+        assert!(lock.contains("version = 4"), "{lock}");
+        repo.write("Cargo.lock", &lock.replace("version = 4", "version = 3"));
+    }
+
+    #[test]
+    fn a_lock_file_that_resolves_to_the_same_reruns_nothing() {
+        let (repo, db) = locked(true);
+        rewrite_lock(&repo);
+        let plan = plan(&repo, &db);
+        assert_eq!(run(&plan), [""; 0]);
+        assert!(
+            std::fs::read_to_string(repo.0.join("Cargo.lock")).unwrap().contains("version = 3")
+        );
+    }
+
+    #[test]
+    fn a_lock_file_reruns_everything_if_it_is_not_known_what_it_means() {
+        let (repo, db) = locked(false);
+        rewrite_lock(&repo);
+        let plan = plan(&repo, &db);
+        assert_eq!(run(&plan), ALL);
+        assert_eq!(plan.run["util"], Reason::Everything("Cargo.lock".to_string()));
+    }
+
+    #[test]
+    fn other_dependencies_rerun_the_targets_of_the_package() {
+        let repo = workspace();
+        let db = Db::in_memory().unwrap();
+        let first = plan(&repo, &db);
+        let mut passed = passing(&ALL);
+        for (target, inputs) in &mut passed {
+            inputs.insert(READ.to_string(), group(&[]));
+            let resolution = first.workspace.packages[&first.packages[target]].resolution.clone();
+            // `app` was tested with other versions of its dependencies.
+            let stored = if first.packages[target] == "app" {
+                "other".to_string()
+            } else {
+                resolution.unwrap()
+            };
+            inputs.insert(LOCK.to_string(), BTreeSet::from([stored]));
+        }
+        assert!(first.record(&db, &passed).unwrap());
+        repo.write("README.md", "\n");
+        let plan = plan(&repo, &db);
+        assert_eq!(run(&plan), ["app", "app::api"]);
+        assert_eq!(
+            plan.details["app"].changes,
+            [("Cargo.lock".to_string(), "dependencies".to_string())]
+        );
     }
 
     #[test]

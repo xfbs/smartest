@@ -114,6 +114,9 @@ kept in groups:
   is not there, as cargo picks it up when it appears.
 
 - `read`: the files its tests used at run time, see below.
+- `lock`: a hash over the packages from outside the repository that its
+  package is built with, as cargo resolved them: name, version, source
+  and features. Dev-dependencies count for the package itself only.
 
 Environment variables are inputs as well, with their value: those read
 with `env!` or `option_env!`, and those of `rerun-if-env-changed`.
@@ -150,9 +153,12 @@ working tree. The inputs are those of the baseline. A target is tested if:
 
 - A changed file is one of its inputs, or is below a directory that is.
 - A variable among its inputs has another value now.
+- Its `lock` input differs from what cargo resolves now. So a change to
+  `Cargo.lock` reruns the targets of the packages whose dependencies it
+  changes, and what depends on them. Other changes to it rerun nothing.
 - A changed file stands for everything: the workspace's `Cargo.toml`,
-  `Cargo.lock`, `rust-toolchain`, `rust-toolchain.toml` and
-  `.cargo/config.toml`, also in directories above the workspace.
+  `rust-toolchain`, `rust-toolchain.toml` and `.cargo/config.toml`, also in
+  directories above the workspace.
 
 A changed file that is no input of a target does not rerun it. This is
 what cargo does for the build: it only compiles again when one of these

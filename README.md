@@ -40,8 +40,9 @@ What differs:
 - cargo-delta works by package and finds the files a package depends on by
   parsing its source. Smartest works by test target (unit tests, each
   integration test) and takes the files from what rustc reports after a build.
-- cargo-delta can scope a `Cargo.lock` change to the packages it concerns.
-  Smartest reruns everything when `Cargo.lock` changes, for now.
+- Both scope a `Cargo.lock` change to the packages it concerns. cargo-delta
+  compares two resolutions. Smartest stores a hash of the resolution with
+  each result.
 
 ### [cargo-nextest](https://github.com/nextest-rs/nextest)
 

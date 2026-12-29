@@ -20,6 +20,10 @@ use std::path::{Component, Path, PathBuf};
 /// `lib:core`.
 pub type Inputs = BTreeMap<String, BTreeSet<String>>;
 
+/// The group with the one input that stands for the resolved dependencies
+/// of the target's package, see `impact::resolutions`.
+pub const LOCK: &str = "lock";
+
 /// `path` without `.` and `..` parts, as far as that can be told from the
 /// path alone.
 pub fn normalize(path: &Path) -> PathBuf {
@@ -309,6 +313,11 @@ impl Units {
                     inputs.insert(format!("bin:{package}/{target}"), bin);
                 }
             }
+        }
+        // What its dependencies from outside the repository resolve to.
+        let package = workspace.packages.get(&binary.package);
+        if let Some(resolution) = package.and_then(|package| package.resolution.as_ref()) {
+            inputs.insert(LOCK.to_string(), BTreeSet::from([resolution.clone()]));
         }
         for package in workspace.closure(&binary.package) {
             inputs.insert(format!("package:{package}"), self.package(workspace, &package));

@@ -11,6 +11,55 @@ use std::process::{Command, Stdio};
 const GLOBAL: [&str; 5] =
     ["Cargo.lock", "rust-toolchain", "rust-toolchain.toml", ".cargo/config", ".cargo/config.toml"];
 
+/// For each package in the repository, by its id, a hash over what cargo
+/// resolved its dependencies from outside the repository to: the name,
+/// version, source and features of every package it is built with. This
+/// is the part of `Cargo.lock` that matters to the package.
+fn resolutions(metadata: &Value) -> BTreeMap<String, String> {
+    fn list(value: &Value) -> &[Value] {
+        value.as_array().map_or(&[][..], Vec::as_slice)
+    }
+    let local: BTreeSet<&str> = list(&metadata["packages"])
+        .iter()
+        .filter(|package| package["source"].is_null())
+        .filter_map(|package| package["id"].as_str())
+        .collect();
+    let nodes: BTreeMap<&str, &Value> = list(&metadata["resolve"]["nodes"])
+        .iter()
+        .filter_map(|node| Some((node["id"].as_str()?, node)))
+        .collect();
+    let mut resolutions = BTreeMap::new();
+    for start in local.iter().filter(|id| nodes.contains_key(*id)) {
+        // As in `closure`: its own dependencies of every kind, and of
+        // those all but the dev-dependencies.
+        let mut reached = BTreeSet::from([*start]);
+        let mut pending = vec![*start];
+        while let Some(id) = pending.pop() {
+            for dependency in list(&nodes[id]["deps"]) {
+                let kinds = list(&dependency["dep_kinds"]);
+                let linked = kinds.is_empty() || kinds.iter().any(|kind| kind["kind"] != "dev");
+                let Some(to) = dependency["pkg"].as_str() else { continue };
+                if (id == *start || linked) && nodes.contains_key(to) && reached.insert(to) {
+                    pending.push(to);
+                }
+            }
+        }
+        let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+        for id in reached.iter().filter(|id| !local.contains(*id)) {
+            hasher.update(id.as_bytes());
+            for feature in list(&nodes[id]["features"]) {
+                hasher.update(b" ");
+                hasher.update(feature.as_str().unwrap_or_default().as_bytes());
+            }
+            hasher.update(b"\n");
+        }
+        if let Ok(hash) = hasher.try_finalize() {
+            resolutions.insert(start.to_string(), hash.to_string());
+        }
+    }
+    resolutions
+}
+
 /// A package whose sources are in the repository.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Package {
@@ -29,6 +78,9 @@ pub struct Package {
     pub targets: Vec<Target>,
     /// Whether it has a library.
     pub library: bool,
+    /// A hash over the packages from outside the repository that it is
+    /// built with, see `resolutions`. `None` if cargo did not say.
+    pub resolution: Option<String>,
 }
 
 /// A cargo target that is built into a test binary.
@@ -81,6 +133,12 @@ impl Workspace {
             };
             within(self.root.as_bytes(), &String::from_utf8_lossy(dir))
         })
+    }
+
+    /// Whether `path` is the lock file of the workspace.
+    pub fn is_lock(&self, path: &[u8]) -> bool {
+        let lock = [self.root.as_bytes(), b"Cargo.lock"].join(&b'/');
+        path == lock.strip_prefix(b"/").unwrap_or(&lock)
     }
 
     /// The package that `path` belongs to: the one with the closest directory above it.
@@ -150,6 +208,7 @@ impl Workspace {
             .flatten()
             .filter_map(Value::as_str)
             .collect();
+        let resolutions = resolutions(metadata);
         let mut packages = BTreeMap::new();
         for package in metadata["packages"].as_array().into_iter().flatten() {
             // Packages from a registry or from git have a source.
@@ -196,6 +255,7 @@ impl Workspace {
                 links: local(false),
                 targets,
                 library,
+                resolution: package["id"].as_str().and_then(|id| resolutions.get(id)).cloned(),
             };
             packages.insert(name.to_string(), package);
         }
@@ -390,6 +450,55 @@ mod tests {
         assert_eq!(workspace.closure("helper"), set(&["helper", "fixtures"]));
         assert_eq!(workspace.closure("deep"), set(&["deep"]));
         assert_eq!(workspace.closure("unknown"), set(&["unknown"]));
+    }
+
+    /// `app` uses `core` and `serde`, `core` uses `itoa` and, for its
+    /// tests only, `rand`.
+    fn resolved(serde: &str, serde_features: &[&str], rand: &str) -> BTreeMap<String, String> {
+        let dep = |pkg: &str, kind: Value| json!({ "pkg": pkg, "dep_kinds": [{ "kind": kind }] });
+        let (serde, rand) = (format!("registry#serde@{serde}"), format!("registry#rand@{rand}"));
+        resolutions(&json!({
+            "packages": [
+                { "id": "path#app", "source": null },
+                { "id": "path#core", "source": null },
+                { "id": serde, "source": "registry" },
+                { "id": "registry#itoa@1.0.0", "source": "registry" },
+                { "id": rand, "source": "registry" },
+            ],
+            "resolve": { "nodes": [
+                { "id": "path#app", "features": [], "deps": [
+                    dep("path#core", Value::Null), dep(&serde, Value::Null),
+                ] },
+                { "id": "path#core", "features": [], "deps": [
+                    dep("registry#itoa@1.0.0", json!("build")), dep(&rand, json!("dev")),
+                ] },
+                { "id": serde, "features": serde_features, "deps": [] },
+                { "id": "registry#itoa@1.0.0", "features": [], "deps": [] },
+                { "id": rand, "features": [], "deps": [] },
+            ] },
+        }))
+    }
+
+    #[test]
+    fn resolutions_cover_what_a_package_is_built_with() {
+        let base = resolved("1.0.0", &["std"], "0.8.0");
+        assert_eq!(base.keys().collect::<Vec<_>>(), ["path#app", "path#core"]);
+        assert_eq!(base, resolved("1.0.0", &["std"], "0.8.0"));
+        // Another version or feature of `serde` only concerns `app`.
+        for other in
+            [resolved("1.0.1", &["std"], "0.8.0"), resolved("1.0.0", &["std", "derive"], "0.8.0")]
+        {
+            assert_ne!(other["path#app"], base["path#app"]);
+            assert_eq!(other["path#core"], base["path#core"]);
+        }
+        // A dev-dependency of `core` is not part of what `app` is built with.
+        let other = resolved("1.0.0", &["std"], "0.9.0");
+        assert_eq!(other["path#app"], base["path#app"]);
+        assert_ne!(other["path#core"], base["path#core"]);
+        // Without a resolution, nothing is known.
+        assert!(
+            resolutions(&json!({ "packages": [{ "id": "path#app", "source": null }] })).is_empty()
+        );
     }
 
     fn sample_metadata() -> Value {
