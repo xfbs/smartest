@@ -90,6 +90,12 @@ those of the current build.
 The files come from the dep-info that rustc writes for each crate it compiles:
 sources, and what `include_str!` and its kin pull in.
 
+Cargo puts a binary in a fixed place as a hard link, and the dep-info stays in
+the build directory, next to that of older builds and of `cargo check` and
+`cargo clippy`. The one that counts is that of the file the binary is a link
+to. If there is no such file, cargo made a copy: then all that built an
+executable count. If none is found, the whole package directory is the input.
+
 Environment variables are inputs too, with their value: those read with `env!`
 or `option_env!`, and those of `rerun-if-env-changed`. Variables that cargo
 sets itself are left out.

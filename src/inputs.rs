@@ -150,9 +150,27 @@ fn directory(dir: &Path, roots: &Roots) -> Option<String> {
     Some(if dir.is_empty() { "/".to_string() } else { format!("{dir}/") })
 }
 
+/// Whether this is a dep-info file as rustc writes it. Those have a rule
+/// without sources for each file. The summary that cargo puts next to a
+/// binary it copied has one rule only, and no variables.
+fn from_rustc(file: &Path) -> bool {
+    std::fs::read_to_string(file)
+        .is_ok_and(|text| text.lines().any(|line| !line.starts_with('#') && line.ends_with(':')))
+}
+
+/// Whether two paths are the same file on disk, as with a hard link.
+fn same_file(one: &Path, other: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(one), std::fs::metadata(other)) {
+        (Ok(one), Ok(other)) => one.dev() == other.dev() && one.ino() == other.ino(),
+        _ => false,
+    }
+}
+
 /// Where rustc put the dep-info file of an artifact. For a binary that
 /// cargo copies to a fixed place, it stays behind in the build directory,
-/// possibly next to those of older builds.
+/// next to those of older builds and of `cargo check` and `cargo clippy`.
+/// Those must not be taken: they name other files and variables.
 fn dep_info_files(artifact: &Artifact) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for file in &artifact.files {
@@ -165,7 +183,7 @@ fn dep_info_files(artifact: &Artifact) -> Vec<PathBuf> {
         let stem = name.split('.').next().unwrap_or(name);
         let stem = stem.strip_prefix("lib").filter(|_| name.contains('.')).unwrap_or(stem);
         for candidate in [dir.join(format!("{name}.d")), dir.join(format!("{stem}.d"))] {
-            if candidate.is_file() && !found.contains(&candidate) {
+            if from_rustc(&candidate) && !found.contains(&candidate) {
                 found.push(candidate);
             }
         }
@@ -185,6 +203,7 @@ fn dep_info_files(artifact: &Artifact) -> Vec<PathBuf> {
         let mut dirs: Vec<PathBuf> = vec![profile.join("deps"), profile.join("examples")];
         let units = std::fs::read_dir(profile.join("build").join(&artifact.package));
         dirs.extend(units.into_iter().flatten().flatten().map(|unit| unit.path().join("out")));
+        let mut linked = Vec::new();
         for dir in dirs {
             for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
                 let entry_name = entry.file_name();
@@ -196,11 +215,22 @@ fn dep_info_files(artifact: &Artifact) -> Vec<PathBuf> {
                             .strip_prefix(wanted)
                             .is_some_and(|rest| rest.starts_with('-') && !rest[1..].contains('-'))
                 });
-                if matches {
-                    found.push(entry.path());
+                if !matches {
+                    continue;
+                }
+                // What the unit built. A unit of `cargo check` has none.
+                let built = entry.path().with_extension("");
+                if same_file(&built, file) {
+                    return vec![entry.path()];
+                }
+                if built.is_file() {
+                    linked.push(entry.path());
                 }
             }
         }
+        // No hard link, so cargo copied the file. Take all units that
+        // built something, as there is no telling which one it was.
+        found.extend(linked);
     }
     found
 }
@@ -427,6 +457,67 @@ app/src/lib.rs:
             "env:NOT_SET",
         ];
         assert_eq!(dep_info(text, &roots()), set(&expected));
+    }
+
+    /// A build directory in the old layout, with one unit per entry:
+    /// the hash, the variable its dep-info names, and whether it built
+    /// an executable.
+    fn build_dir(name: &str, units: &[(&str, &str, bool)]) -> (PathBuf, Artifact) {
+        let dir = std::env::temp_dir().join(format!("smartest-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("deps")).unwrap();
+        for (hash, variable, executable) in units {
+            let unit = dir.join("deps").join(format!("tool-{hash}"));
+            let text = format!(
+                "{0}: src/main.rs\n\nsrc/main.rs:\n\n# env-dep:{variable}\n",
+                unit.display()
+            );
+            std::fs::write(unit.with_extension("d"), text).unwrap();
+            if *executable {
+                std::fs::write(&unit, hash).unwrap();
+            }
+        }
+        // What cargo writes next to the binary is no dep-info of rustc.
+        std::fs::write(
+            dir.join("tool.d"),
+            format!("{}: src/main.rs\n", dir.join("tool").display()),
+        )
+        .unwrap();
+        let artifact = Artifact {
+            package: "tool".to_string(),
+            kind: "bin".to_string(),
+            target: "tool".to_string(),
+            test: false,
+            files: vec![dir.join("tool")],
+        };
+        (dir, artifact)
+    }
+
+    fn names(files: &[PathBuf]) -> Vec<String> {
+        let mut names: Vec<String> = files
+            .iter()
+            .map(|file| file.file_name().unwrap().to_str().unwrap().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_binary_takes_the_dep_info_of_the_unit_it_is_linked_to() {
+        let units = [("1111", "OLD", true), ("2222", "NOW", true), ("3333", "CLIPPY_ARGS", false)];
+        let (dir, artifact) = build_dir("linked", &units);
+        std::fs::hard_link(dir.join("deps/tool-2222"), dir.join("tool")).unwrap();
+        assert_eq!(names(&dep_info_files(&artifact)), ["tool-2222.d"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_copied_binary_leaves_out_units_that_built_nothing() {
+        let units = [("1111", "OLD", true), ("2222", "NOW", true), ("3333", "CLIPPY_ARGS", false)];
+        let (dir, artifact) = build_dir("copied", &units);
+        std::fs::copy(dir.join("deps/tool-2222"), dir.join("tool")).unwrap();
+        assert_eq!(names(&dep_info_files(&artifact)), ["tool-1111.d", "tool-2222.d"]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

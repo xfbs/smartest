@@ -40,7 +40,7 @@ const NOT_HASHED: [&str; 3] = ["CARGO_BUILD_JOBS", "CARGO_BUILD_TARGET_DIR", "CA
 /// The version of the rules that decide what is tested. A result that was
 /// remembered under other rules does not count: it may be one that these
 /// rules would not have remembered.
-pub const RULES: u32 = 2;
+pub const RULES: u32 = 3;
 
 /// Variables that tests get, and that are taken not to change a result:
 /// where things are, who runs them, and how output looks.
