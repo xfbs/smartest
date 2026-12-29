@@ -2,7 +2,7 @@
 
 use anyhow::{Context as _, Result};
 use rusqlite::{Connection, params};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 /// How many of the most recent passing runs an estimate is based on.
@@ -88,6 +88,13 @@ impl Db {
     }
 
     fn set_up(conn: Connection) -> Result<Self> {
+        // Rows from when whole packages were remembered say nothing about
+        // the inputs of a target. All they cost is one full run.
+        let outdated = conn.prepare("SELECT 1 FROM tested LIMIT 0").is_ok()
+            && conn.prepare("SELECT inputs FROM tested LIMIT 0").is_err();
+        if outdated {
+            conn.execute_batch("DROP TABLE tested")?;
+        }
         conn.pragma_update(None, "journal_mode", "WAL")?;
         // One row is written per test; don't sync the disk for each of them.
         conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -106,8 +113,9 @@ impl Db {
                 concurrent INTEGER NOT NULL,
                 attempt INTEGER NOT NULL DEFAULT 1
             );
-            -- A row says: all tests of the package passed on this tree. The
-            -- time is for cleaning up only, nothing is selected by it.
+            -- A row says: all tests of the target passed on this tree, and
+            -- these were the files it was built from. The time is for
+            -- cleaning up only, nothing is selected by it.
             CREATE TABLE IF NOT EXISTS tested (
                 gitroot TEXT NOT NULL,
                 cargoroot TEXT NOT NULL,
@@ -116,9 +124,15 @@ impl Db {
                 target TEXT NOT NULL,
                 env TEXT NOT NULL,
                 tree TEXT NOT NULL,
-                package TEXT NOT NULL,
+                test_target TEXT NOT NULL,
+                inputs TEXT NOT NULL,
                 tested_at INTEGER NOT NULL DEFAULT (unixepoch()),
-                PRIMARY KEY (gitroot, cargoroot, profile, toolchain, target, env, tree, package)
+                PRIMARY KEY (gitroot, cargoroot, profile, toolchain, target, env, tree, test_target)
+            ) WITHOUT ROWID;
+            -- Lists of files, by their hash. Many rows share a list.
+            CREATE TABLE IF NOT EXISTS inputs (
+                hash TEXT PRIMARY KEY,
+                files TEXT NOT NULL
             ) WITHOUT ROWID;",
         )?;
         // Databases from before retries don't have this column.
@@ -176,13 +190,21 @@ impl Db {
         })
     }
 
-    /// Record that all tests of `package` passed on `tree`. Doing so again
-    /// only renews the time.
-    pub fn record_tested(&self, context: &Context, tree: &str, package: &str) -> Result<()> {
+    /// Record that all tests of the target `test_target` passed on `tree`,
+    /// with `inputs` saying what it was built from. Doing so again only
+    /// renews the time.
+    pub fn record_tested(
+        &self,
+        context: &Context,
+        tree: &str,
+        test_target: &str,
+        inputs: &str,
+    ) -> Result<()> {
         self.0.execute(
-            "INSERT INTO tested (gitroot, cargoroot, profile, toolchain, target, env, tree, package)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT DO UPDATE SET tested_at = unixepoch()",
+            "INSERT INTO tested
+                (gitroot, cargoroot, profile, toolchain, target, env, tree, test_target, inputs)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT DO UPDATE SET tested_at = unixepoch(), inputs = excluded.inputs",
             params![
                 context.gitroot,
                 context.cargoroot,
@@ -191,17 +213,18 @@ impl Db {
                 context.target,
                 context.env,
                 tree,
-                package
+                test_target,
+                inputs
             ],
         )?;
         Ok(())
     }
 
-    /// Every tree with tests that passed in this context, and the packages
-    /// that passed on it.
-    pub fn tested(&self, context: &Context) -> Result<HashMap<String, HashSet<String>>> {
+    /// Every tree with tests that passed in this context: the targets that
+    /// passed on it, each with its inputs.
+    pub fn tested(&self, context: &Context) -> Result<HashMap<String, HashMap<String, String>>> {
         let mut statement = self.0.prepare(
-            "SELECT tree, package FROM tested
+            "SELECT tree, test_target, inputs FROM tested
              WHERE gitroot = ?1 AND cargoroot = ?2 AND profile = ?3 AND toolchain = ?4
                AND target = ?5 AND env = ?6",
         )?;
@@ -214,14 +237,32 @@ impl Db {
                 context.target,
                 context.env
             ],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+            },
         )?;
-        let mut trees: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut trees: HashMap<String, HashMap<String, String>> = HashMap::new();
         for row in rows {
-            let (tree, package) = row?;
-            trees.entry(tree).or_default().insert(package);
+            let (tree, test_target, inputs) = row?;
+            trees.entry(tree).or_default().insert(test_target, inputs);
         }
         Ok(trees)
+    }
+
+    /// Keep a list of files under its hash.
+    pub fn store_files(&self, hash: &str, files: &str) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO inputs (hash, files) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+            params![hash, files],
+        )?;
+        Ok(())
+    }
+
+    /// The list of files with this hash.
+    pub fn files(&self, hash: &str) -> Result<Option<String>> {
+        let mut statement = self.0.prepare("SELECT files FROM inputs WHERE hash = ?1")?;
+        let mut rows = statement.query_map([hash], |row| row.get::<_, String>(0))?;
+        Ok(rows.next().transpose()?)
     }
 
     /// Estimates for every test with at least one passing run, keyed by (binary, test).
@@ -295,8 +336,11 @@ mod tests {
         }
     }
 
-    fn packages(names: &[&str]) -> HashSet<String> {
-        names.iter().map(|name| name.to_string()).collect()
+    /// The targets that passed on a tree, without their inputs.
+    fn names(targets: &HashMap<String, String>) -> Vec<&str> {
+        let mut names: Vec<&str> = targets.keys().map(String::as_str).collect();
+        names.sort();
+        names
     }
 
     #[test]
@@ -308,19 +352,19 @@ mod tests {
     #[test]
     fn tested_packages_come_back_by_tree() {
         let db = Db::in_memory().unwrap();
-        db.record_tested(&context(), TREE_A, "core").unwrap();
-        db.record_tested(&context(), TREE_A, "app").unwrap();
-        db.record_tested(&context(), TREE_B, "core").unwrap();
+        db.record_tested(&context(), TREE_A, "core", "{}").unwrap();
+        db.record_tested(&context(), TREE_A, "app", "{}").unwrap();
+        db.record_tested(&context(), TREE_B, "core", "{}").unwrap();
         let tested = db.tested(&context()).unwrap();
         assert_eq!(tested.len(), 2);
-        assert_eq!(tested[TREE_A], packages(&["core", "app"]));
-        assert_eq!(tested[TREE_B], packages(&["core"]));
+        assert_eq!(names(&tested[TREE_A]), ["app", "core"]);
+        assert_eq!(names(&tested[TREE_B]), ["core"]);
     }
 
     #[test]
     fn every_part_of_the_context_has_to_match() {
         let db = Db::in_memory().unwrap();
-        db.record_tested(&context(), TREE_A, "core").unwrap();
+        db.record_tested(&context(), TREE_A, "core", "{}").unwrap();
         let others = [
             Context { gitroot: "/home/me/other/.git".into(), ..context() },
             Context { cargoroot: "tools/Cargo.toml".into(), ..context() },
@@ -334,19 +378,19 @@ mod tests {
         }
         // Results in another context don't get in the way of this one either.
         for other in &others {
-            db.record_tested(other, TREE_B, "app").unwrap();
+            db.record_tested(other, TREE_B, "app", "{}").unwrap();
         }
         let tested = db.tested(&context()).unwrap();
         assert_eq!(tested.len(), 1);
-        assert_eq!(tested[TREE_A], packages(&["core"]));
+        assert_eq!(names(&tested[TREE_A]), ["core"]);
     }
 
     #[test]
     fn recording_twice_keeps_one_row_and_renews_the_time() {
         let db = Db::in_memory().unwrap();
-        db.record_tested(&context(), TREE_A, "core").unwrap();
+        db.record_tested(&context(), TREE_A, "core", "{}").unwrap();
         db.0.execute("UPDATE tested SET tested_at = 1", []).unwrap();
-        db.record_tested(&context(), TREE_A, "core").unwrap();
+        db.record_tested(&context(), TREE_A, "core", "{}").unwrap();
         let (count, time): (i64, i64) =
             db.0.query_row("SELECT count(*), max(tested_at) FROM tested", [], |row| {
                 Ok((row.get(0)?, row.get(1)?))
@@ -390,9 +434,9 @@ mod tests {
         for _ in 0..2 {
             db.record(&run(&context().gitroot, "works")).unwrap();
             db.record(&run(&other.gitroot, "works")).unwrap();
-            db.record_tested(&context(), TREE_A, "core").unwrap();
-            db.record_tested(&context(), TREE_B, "core").unwrap();
-            db.record_tested(&other, TREE_A, "core").unwrap();
+            db.record_tested(&context(), TREE_A, "core", "{}").unwrap();
+            db.record_tested(&context(), TREE_B, "core", "{}").unwrap();
+            db.record_tested(&other, TREE_A, "core", "{}").unwrap();
         }
 
         // Tests and timing are cleared apart from each other.
@@ -427,6 +471,36 @@ mod tests {
     }
 
     #[test]
+    fn recording_again_replaces_the_inputs() {
+        let db = Db::in_memory().unwrap();
+        db.record_tested(&context(), TREE_A, "core", r#"{"own":"1"}"#).unwrap();
+        db.record_tested(&context(), TREE_A, "core", r#"{"own":"2"}"#).unwrap();
+        assert_eq!(db.tested(&context()).unwrap()[TREE_A]["core"], r#"{"own":"2"}"#);
+    }
+
+    #[test]
+    fn file_lists_are_kept_by_hash() {
+        let db = Db::in_memory().unwrap();
+        assert_eq!(db.files("abc").unwrap(), None);
+        db.store_files("abc", "src/lib.rs\nsrc/a.rs").unwrap();
+        db.store_files("abc", "ignored, the hash says it is the same").unwrap();
+        assert_eq!(db.files("abc").unwrap().as_deref(), Some("src/lib.rs\nsrc/a.rs"));
+    }
+
+    #[test]
+    fn a_table_from_before_targets_is_replaced() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tested (gitroot TEXT, tree TEXT, package TEXT);
+             INSERT INTO tested VALUES ('/a/.git', 'aaaa', 'core');",
+        )
+        .unwrap();
+        let db = Db::set_up(conn).unwrap();
+        assert!(db.tested(&context()).unwrap().is_empty());
+        db.record_tested(&context(), TREE_A, "core", "{}").unwrap();
+    }
+
+    #[test]
     fn the_time_does_not_identify_a_row() {
         let db = Db::in_memory().unwrap();
         let key: String =
@@ -438,5 +512,6 @@ mod tests {
             .unwrap();
         assert!(!key.contains("tested_at"), "{key}");
         assert_eq!(key.split(',').count(), 8);
+        assert!(!key.contains("inputs"), "{key}");
     }
 }

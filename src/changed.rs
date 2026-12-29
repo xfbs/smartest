@@ -1,54 +1,61 @@
-//! Testing only what changed: which packages of a run can be skipped,
-//! because their tests passed on a state that they have not changed since.
+//! Testing only what changed: which test targets of a run can be skipped,
+//! because they passed on a state that their inputs have not changed since.
 //! See `docs/changed.md`.
 
 use crate::baseline::{self, Baseline};
 use crate::db::{Context, Db};
-use crate::impact::{Modified, Workspace};
+use crate::discover::Build;
+use crate::impact::Workspace;
+use crate::inputs::{self, Inputs, Roots, Units};
 use crate::{context, impact, tree};
 use anyhow::{Context as _, Result, bail};
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-/// Why a package has to be tested.
+/// Why a target has to be tested.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reason {
     /// It did not pass on any state in the history.
     Untested,
-    /// It changed, or a package it depends on did.
+    /// One of its inputs changed.
     Affected,
-    /// This file changed, and it may matter to every package.
+    /// This file changed, and it may matter to every target.
     Everything(String),
     /// The run was told to test everything.
     Forced,
 }
 
-/// What is behind the decision on a package, for `explain`.
+/// What is behind the decision on a target, for `explain`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Detail {
     /// The state it last passed on, if there is one in the history.
     pub baseline: Option<Baseline>,
-    /// The files that changed since and make it run, each with the package
-    /// the file belongs to.
-    pub files: Vec<(String, String)>,
-    /// From the package along its dependencies to one that changed.
-    pub route: Vec<String>,
+    /// What changed since and makes it run, each with the group of inputs
+    /// it is in: a file, or `env NAME` for an environment variable.
+    pub changes: Vec<(String, String)>,
 }
 
-/// What a run has to test and what it can skip.
+/// What a run has to test and what it can skip. Targets go by the name of
+/// their test binary.
 pub struct Plan {
     /// The root manifest of the workspace.
     manifest: PathBuf,
     pub context: Context,
     /// The hash of the working tree when the plan was made.
     pub tree: gix::ObjectId,
-    /// The packages to test, each with the reason.
+    /// The targets to test, each with the reason.
     pub run: BTreeMap<String, Reason>,
-    /// The packages that did not change since they passed on the baseline.
+    /// The targets whose inputs did not change since they passed on the baseline.
     pub skipped: BTreeMap<String, Baseline>,
-    /// For every package of the plan.
+    /// For every target of the plan.
     pub details: BTreeMap<String, Detail>,
+    /// The package of every target of the plan.
+    pub packages: BTreeMap<String, String>,
+    /// The inputs of the skipped targets as they are stored, to pass on.
+    carried: BTreeMap<String, String>,
+    workspace: Workspace,
+    roots: Roots,
 }
 
 /// The hash of the working tree of `repo`.
@@ -59,6 +66,50 @@ fn tree_hash(repo: &gix::Repository) -> Result<(gix::ObjectId, gix::ObjectId, tr
     let worktree = tree::rebuild(repo, Some(head), changes)?
         .unwrap_or_else(|| gix::ObjectId::empty_tree(repo.object_hash()));
     Ok((worktree, head, dirty))
+}
+
+fn hash(text: &str) -> Result<String> {
+    let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+    hasher.update(text.as_bytes());
+    Ok(hasher.try_finalize()?.to_string())
+}
+
+/// Keep `inputs` in the database. Returns what goes into the row of the
+/// target: the hash of each group, as JSON.
+fn store(db: &Db, inputs: &Inputs) -> Result<String> {
+    let mut hashes = BTreeMap::new();
+    for (group, files) in inputs {
+        let text = files.iter().map(String::as_str).collect::<Vec<_>>().join("\n");
+        let hash = hash(&text)?;
+        db.store_files(&hash, &text)?;
+        hashes.insert(group, hash);
+    }
+    Ok(serde_json::to_string(&hashes)?)
+}
+
+/// The inputs that a row of a target refers to. `None` if they are not
+/// all there.
+fn load(
+    db: &Db,
+    stored: &str,
+    cache: &mut HashMap<String, BTreeSet<String>>,
+) -> Result<Option<Inputs>> {
+    let Ok(hashes) = serde_json::from_str::<BTreeMap<String, String>>(stored) else {
+        return Ok(None);
+    };
+    let mut inputs = Inputs::new();
+    for (group, hash) in hashes {
+        let files = match cache.entry(hash) {
+            Entry::Occupied(entry) => entry.get().clone(),
+            Entry::Vacant(entry) => {
+                let Some(text) = db.files(entry.key())? else { return Ok(None) };
+                let files = text.lines().filter(|line| !line.is_empty()).map(String::from);
+                entry.insert(files.collect()).clone()
+            }
+        };
+        inputs.insert(group, files);
+    }
+    Ok(Some(inputs))
 }
 
 impl Plan {
@@ -75,17 +126,27 @@ impl Plan {
         let manifest = Path::new(root).join("Cargo.toml");
         let repo = tree::open(Path::new(root))?;
         let context = context::current(&manifest, profile, &context::DEFAULT_ENV)?;
-        let workspace = Workspace::from_metadata(&metadata, tree::root(&repo)?)?;
+        let repo_root = tree::root(&repo)?.canonicalize()?;
+        let workspace = Workspace::from_metadata(&metadata, &repo_root)?;
+        let roots = Roots { workspace: Path::new(root).canonicalize()?, repo: repo_root };
 
         let members = workspace.members();
-        let scope: BTreeSet<String> = if selection.is_empty() {
-            members
-        } else {
-            if let Some(unknown) = selection.iter().find(|name| !members.contains(*name)) {
-                bail!("{unknown} is not the name of a package in the workspace");
+        if let Some(unknown) = selection.iter().find(|name| !members.contains(*name)) {
+            bail!("{unknown} is not the name of a package in the workspace");
+        }
+        // Every target with tests, by the name of its test binary.
+        let mut all: BTreeMap<String, String> = BTreeMap::new();
+        for member in &members {
+            for target in &workspace.packages[member].targets {
+                all.insert(target.id.clone(), member.clone());
             }
-            selection.iter().cloned().collect()
-        };
+        }
+        let selected = |package: &String| selection.is_empty() || selection.contains(package);
+        let packages: BTreeMap<String, String> = all
+            .iter()
+            .filter(|(_, package)| selected(package))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
 
         let (worktree, head, dirty) = tree_hash(&repo)?;
         // A workspace in a directory that git ignores never changes as
@@ -94,84 +155,167 @@ impl Plan {
             bail!("git ignores {}", manifest.display());
         }
         let tested = db.tested(&context)?;
-        let names: Vec<&str> = scope.iter().map(String::as_str).collect();
-        let baselines = baseline::find(&repo, worktree, &tested, &names, baseline::LIMIT)?;
+        let passed: HashMap<String, HashSet<String>> = tested
+            .iter()
+            .map(|(tree, targets)| (tree.clone(), targets.keys().cloned().collect()))
+            .collect();
+        // Also for the targets that are not selected: what they were built
+        // from tells which files are theirs alone.
+        let names: Vec<&str> = all.keys().map(String::as_str).collect();
+        let baselines = baseline::find(&repo, worktree, &passed, &names, baseline::LIMIT)?;
+        let mut cache = HashMap::new();
+        let mut inputs: BTreeMap<&String, (Inputs, &String)> = BTreeMap::new();
+        for (target, baseline) in &baselines {
+            let stored = &tested[&baseline.tree.to_string()][target];
+            if let Some(loaded) = load(db, stored, &mut cache)? {
+                inputs.insert(target, (loaded, stored));
+            }
+        }
+        // Files that are known to be a source of something. A changed file
+        // that is not among them is new, or is not source code.
+        let known: BTreeSet<&String> =
+            inputs.values().flat_map(|(groups, _)| groups.values().flatten()).collect();
 
-        // What changed since a baseline is the same for every package with that baseline.
-        type Changes = (Vec<String>, Modified, BTreeSet<String>);
-        let mut changes: HashMap<gix::ObjectId, Changes> = HashMap::new();
+        // What changed since a baseline is the same for every target with that baseline.
+        let mut changes: HashMap<gix::ObjectId, Vec<String>> = HashMap::new();
         let (mut run, mut skipped) = (BTreeMap::new(), BTreeMap::new());
-        let mut details = BTreeMap::new();
-        for package in scope {
-            let Some(baseline) = baselines.get(&package) else {
-                details.insert(package.clone(), Detail::default());
-                run.insert(package, Reason::Untested);
+        let (mut details, mut carried) = (BTreeMap::new(), BTreeMap::new());
+        for (target, package) in &packages {
+            let (Some(baseline), Some((groups, stored))) =
+                (baselines.get(target), inputs.get(target))
+            else {
+                details.insert(target.clone(), Detail::default());
+                run.insert(target.clone(), Reason::Untested);
                 continue;
             };
             let mut detail = Detail { baseline: Some(*baseline), ..Default::default() };
-            // It passed on exactly this state. That tree may not be stored
-            // anywhere, and there is nothing to compare.
-            if baseline.tree == worktree {
-                details.insert(package.clone(), detail);
-                skipped.insert(package, *baseline);
-                continue;
-            }
-            let (files, modified, affected) = match changes.entry(baseline.tree) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => {
-                    let changed = tree::changed(&repo, baseline.tree, head, &dirty)?;
-                    let modified = workspace.modified(changed.iter().map(|path| path.as_slice()));
-                    let affected = match &modified {
-                        Modified::Packages(packages) => workspace.affected(packages),
-                        Modified::Everything(_) => BTreeSet::new(),
-                    };
-                    let files = changed.iter().map(|path| path.to_string()).collect();
-                    entry.insert((files, modified, affected))
-                }
-            };
-            match modified {
-                Modified::Everything(path) => {
-                    detail.files.push((path.clone(), String::new()));
-                    run.insert(package.clone(), Reason::Everything(path.clone()));
-                }
-                Modified::Packages(_) if !affected.contains(&package) => {
-                    skipped.insert(package.clone(), *baseline);
-                }
-                Modified::Packages(packages) => {
-                    // The changed files of the packages that it depends on,
-                    // and of itself.
-                    let reaches = |name: &String| {
-                        workspace.route(&package, &BTreeSet::from([name.clone()])).is_some()
-                    };
-                    let reached: BTreeSet<&str> =
-                        packages.iter().filter(|name| reaches(name)).map(String::as_str).collect();
-                    for file in files.iter() {
-                        let owner = workspace.owner(file.as_bytes()).unwrap_or_default();
-                        if reached.contains(owner) {
-                            detail.files.push((file.clone(), owner.to_string()));
+            let mut everything = None;
+            // If it passed on exactly this state, there are no files to
+            // compare, and that tree may not be stored anywhere.
+            if baseline.tree != worktree {
+                let changed = match changes.entry(baseline.tree) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let changed = tree::changed(&repo, baseline.tree, head, &dirty)?;
+                        entry.insert(changed.iter().map(|path| path.to_string()).collect())
+                    }
+                };
+                let closure = workspace.closure(package);
+                for file in changed.iter() {
+                    if workspace.is_global(file.as_bytes()) {
+                        everything = Some(file.clone());
+                        break;
+                    }
+                    let group = groups.iter().find(|(_, files)| inputs::is_input(files, file));
+                    if let Some((group, _)) = group {
+                        detail.changes.push((file.clone(), group.clone()));
+                    } else if !known.contains(file) {
+                        // Not a source of anything, as far as is known: it
+                        // goes by the directory it is in.
+                        match workspace.owner(file.as_bytes()) {
+                            None => {
+                                everything = Some(file.clone());
+                                break;
+                            }
+                            Some(owner) if closure.contains(owner) => {
+                                detail.changes.push((file.clone(), format!("in {owner}")));
+                            }
+                            Some(_) => {}
                         }
                     }
-                    detail.route = workspace.route(&package, packages).unwrap_or_default();
-                    run.insert(package.clone(), Reason::Affected);
                 }
             }
-            details.insert(package, detail);
+            for (group, files) in groups {
+                for name in inputs::changed_env(files) {
+                    detail.changes.push((format!("env {name}"), group.clone()));
+                }
+            }
+            if let Some(file) = everything {
+                detail.changes = vec![(file.clone(), String::new())];
+                run.insert(target.clone(), Reason::Everything(file));
+            } else if detail.changes.is_empty() {
+                skipped.insert(target.clone(), *baseline);
+                carried.insert(target.clone(), (*stored).clone());
+            } else {
+                run.insert(target.clone(), Reason::Affected);
+            }
+            details.insert(target.clone(), detail);
         }
-        Ok(Plan { manifest, context, tree: worktree, run, skipped, details })
+        Ok(Plan {
+            manifest,
+            context,
+            tree: worktree,
+            run,
+            skipped,
+            details,
+            packages,
+            carried,
+            workspace,
+            roots,
+        })
     }
 
-    /// Don't skip anything: for a run that tests all packages anyway.
+    /// Don't skip anything: for a run that tests all targets anyway.
     pub fn run_all(&mut self) {
-        for (package, _) in std::mem::take(&mut self.skipped) {
-            self.run.insert(package, Reason::Forced);
+        for (target, _) in std::mem::take(&mut self.skipped) {
+            self.run.insert(target, Reason::Forced);
         }
+        self.carried.clear();
     }
 
-    /// Why `package` is tested or skipped, in a few lines.
-    pub fn explain(&self, package: &str) -> Result<String> {
-        let Some(detail) = self.details.get(package) else {
-            bail!("{package} is not the name of a package in the workspace");
-        };
+    /// The packages that have a target to test.
+    pub fn packages_to_build(&self) -> BTreeSet<String> {
+        self.run.keys().filter_map(|target| self.packages.get(target)).cloned().collect()
+    }
+
+    /// What each test binary of `build` was built from, by its name.
+    pub fn inputs(&self, build: &Build) -> BTreeMap<String, Inputs> {
+        let units = Units::new(build, &self.workspace, &self.roots);
+        let binaries = build.binaries.iter();
+        binaries.map(|binary| (binary.id.clone(), units.inputs(&self.workspace, binary))).collect()
+    }
+
+    /// Remember that the targets in `passed` passed their tests, with what
+    /// they were built from, and that the skipped targets still count as
+    /// passed, on the state the plan was made for. Returns `false` and
+    /// remembers nothing if the working tree is not in that state any
+    /// more: there is no telling what the tests ran on.
+    pub fn record(&self, db: &Db, passed: &BTreeMap<String, Inputs>) -> Result<bool> {
+        let dir = self.manifest.parent().context("the manifest is in no directory")?;
+        let (worktree, ..) = tree_hash(&tree::open(dir)?)?;
+        if worktree != self.tree {
+            return Ok(false);
+        }
+        let tree = self.tree.to_string();
+        for (target, inputs) in passed {
+            if !self.skipped.contains_key(target) {
+                db.record_tested(&self.context, &tree, target, &store(db, inputs)?)?;
+            }
+        }
+        for (target, stored) in &self.carried {
+            db.record_tested(&self.context, &tree, target, stored)?;
+        }
+        Ok(true)
+    }
+
+    /// Why a target is tested or skipped, in a few lines. With the name of
+    /// a package, the same for each of its targets.
+    pub fn explain(&self, name: &str) -> Result<String> {
+        if !self.details.contains_key(name) {
+            let targets: Vec<&String> = self
+                .packages
+                .iter()
+                .filter(|(_, package)| *package == name)
+                .map(|(k, _)| k)
+                .collect();
+            if targets.is_empty() {
+                bail!("{name} is not the name of a package or of a test target in the workspace");
+            }
+            let parts: Result<Vec<String>> =
+                targets.iter().map(|target| self.explain(target)).collect();
+            return Ok(parts?.join("\n"));
+        }
+        let detail = &self.details[name];
         let mut lines = Vec::new();
         let baseline = match detail.baseline {
             None => "none: it did not pass on any state in the history".to_string(),
@@ -185,53 +329,29 @@ impl Plan {
                 format!("{} ({back})", commit.to_hex_with_len(7))
             }
         };
-        let verdict = if self.run.contains_key(package) { "tested" } else { "skipped" };
-        lines.push(format!("{package}: {verdict}"));
+        let verdict = if self.run.contains_key(name) { "tested" } else { "skipped" };
+        lines.push(format!("{name}: {verdict}"));
         lines.push(format!("  baseline: {baseline}"));
-        match self.run.get(package) {
-            None => lines.push("  nothing that it depends on changed since".to_string()),
+        match self.run.get(name) {
+            None => lines.push("  none of its inputs changed since".to_string()),
             Some(Reason::Untested | Reason::Forced) => {}
             Some(Reason::Everything(path)) => {
-                lines.push(format!("  changed since: {path}, which may matter to every package"));
+                lines.push(format!("  changed since: {path}, which may matter to every target"));
             }
             Some(Reason::Affected) => {
                 lines.push("  changed since:".to_string());
-                for (file, owner) in &detail.files {
-                    lines.push(format!("    {file} ({owner})"));
-                }
-                if detail.route.len() > 1 {
-                    lines.push(format!("  depends on: {}", detail.route.join(" -> ")));
+                for (what, group) in &detail.changes {
+                    lines.push(format!("    {what} ({group})"));
                 }
             }
         }
         Ok(lines.join("\n"))
     }
 
-    /// Remember that `passed` passed their tests, and that the skipped
-    /// packages still count as passed, on the state the plan was made for.
-    /// Returns `false` and remembers nothing if the working tree is not in
-    /// that state any more: there is no telling what the tests ran on.
-    pub fn record(&self, db: &Db, passed: &BTreeSet<String>) -> Result<bool> {
-        let dir = self.manifest.parent().context("the manifest is in no directory")?;
-        let (worktree, ..) = tree_hash(&tree::open(dir)?)?;
-        if worktree != self.tree {
-            return Ok(false);
-        }
-        let passed = passed.iter().filter(|package| self.run.contains_key(*package));
-        let tree = self.tree.to_string();
-        for package in passed.chain(self.skipped.keys()) {
-            db.record_tested(&self.context, &tree, package)?;
-        }
-        Ok(true)
-    }
-
     /// One line on what is tested and why.
     pub fn summary(&self) -> String {
         let total = self.run.len() + self.skipped.len();
-        let names = |packages: Vec<&String>| {
-            packages.iter().map(|name| name.as_str()).collect::<Vec<_>>().join(", ")
-        };
-        // Where the skipped packages passed: most of the time on one commit.
+        // Where the skipped targets passed: most of the time on one commit.
         let since = {
             let mut commits: Vec<_> =
                 self.skipped.values().map(|baseline| baseline.commit).collect();
@@ -247,7 +367,7 @@ impl Plan {
             Reason::Everything(path) => Some(path),
             _ => None,
         });
-        let count = |count: usize| format!("{count} package{}", if count == 1 { "" } else { "s" });
+        let count = |count: usize| format!("{count} target{}", if count == 1 { "" } else { "s" });
         if self.run.is_empty() {
             format!("Nothing to test: {} unchanged {since}", count(total))
         } else if self.skipped.is_empty() {
@@ -258,32 +378,23 @@ impl Plan {
                 }
                 None => "all changed or were not tested".to_string(),
             };
-            format!(
-                "Testing {}: {why}",
-                if total == 1 {
-                    "the package".to_string()
-                } else {
-                    format!("all {total} packages")
-                }
-            )
+            let all =
+                if total == 1 { "the target".to_string() } else { format!("all {total} targets") };
+            format!("Testing {all}: {why}")
         } else {
-            let untested: Vec<&String> = self
-                .run
-                .iter()
-                .filter(|(_, reason)| **reason == Reason::Untested)
-                .map(|(name, _)| name)
-                .collect();
-            let mut line = format!(
-                "Testing {} of {}: {} ({} unchanged {since})",
+            // A long list says less than its length.
+            const SHOWN: usize = 6;
+            let mut names: Vec<&str> = self.run.keys().take(SHOWN).map(String::as_str).collect();
+            let more = self.run.len().saturating_sub(SHOWN);
+            let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+            names.truncate(SHOWN);
+            format!(
+                "Testing {} of {}: {}{more} ({} unchanged {since})",
                 self.run.len(),
                 count(total),
-                names(self.run.keys().collect()),
+                names.join(", "),
                 self.skipped.len(),
-            );
-            if !untested.is_empty() && untested.len() < self.run.len() {
-                line.push_str(&format!("; not tested before: {}", names(untested)));
-            }
-            line
+            )
         }
     }
 }
@@ -294,7 +405,7 @@ mod tests {
     use crate::tree::tests::Repo;
 
     /// A repository with a workspace of three packages: `app` depends on
-    /// `core`, and `util` stands alone.
+    /// `core` and has an integration test, and `util` stands alone.
     fn workspace() -> Repo {
         let repo = Repo::new();
         repo.write(
@@ -310,9 +421,54 @@ mod tests {
             repo.write(&format!("{name}/Cargo.toml"), &manifest);
             repo.write(&format!("{name}/src/lib.rs"), "pub fn f() {}\n");
         }
+        repo.write("app/tests/api.rs", "mod common;\n#[test]\nfn works() {}\n");
+        repo.write("app/tests/common/mod.rs", "pub fn helper() {}\n");
+        repo.write("app/tests/data/sample.json", "{}\n");
         repo.write(".gitignore", "target/\nCargo.lock\n");
         repo.commit();
         repo
+    }
+
+    const ALL: [&str; 4] = ["app", "app::api", "core", "util"];
+
+    fn group(files: &[&str]) -> BTreeSet<String> {
+        files.iter().map(|file| file.to_string()).collect()
+    }
+
+    /// What the targets of the workspace are built from, as the build
+    /// would report it.
+    fn inputs_of(target: &str) -> Inputs {
+        let core = [("package:core", group(&["core/Cargo.toml"]))];
+        let core_lib = [("lib:core", group(&["core/src/lib.rs"]))];
+        let app = [("package:app", group(&["app/Cargo.toml"]))];
+        let groups: Vec<(&str, BTreeSet<String>)> = match target {
+            "core" => [("own", group(&["core/src/lib.rs"]))].into_iter().chain(core).collect(),
+            "util" => vec![
+                ("own", group(&["util/src/lib.rs"])),
+                ("package:util", group(&["util/Cargo.toml"])),
+            ],
+            "app" => [("own", group(&["app/src/lib.rs"]))]
+                .into_iter()
+                .chain(app)
+                .chain(core)
+                .chain(core_lib)
+                .collect(),
+            "app::api" => [
+                ("own", group(&["app/tests/api.rs", "app/tests/common/mod.rs"])),
+                ("lib:app", group(&["app/src/lib.rs"])),
+            ]
+            .into_iter()
+            .chain(app)
+            .chain(core)
+            .chain(core_lib)
+            .collect(),
+            other => panic!("no target {other}"),
+        };
+        groups.into_iter().map(|(name, files)| (name.to_string(), files)).collect()
+    }
+
+    fn passing(targets: &[&str]) -> BTreeMap<String, Inputs> {
+        targets.iter().map(|target| (target.to_string(), inputs_of(target))).collect()
     }
 
     fn plan(repo: &Repo, db: &Db) -> Plan {
@@ -332,15 +488,18 @@ mod tests {
         plan.skipped.keys().map(String::as_str).collect()
     }
 
-    fn set(names: &[&str]) -> BTreeSet<String> {
-        names.iter().map(|name| name.to_string()).collect()
-    }
-
     /// Test everything and remember it.
     fn pass_all(repo: &Repo, db: &Db) {
-        let plan = plan(repo, db);
-        let all = set(&["app", "core", "util"]);
-        assert!(plan.record(db, &all).unwrap());
+        assert!(plan(repo, db).record(db, &passing(&ALL)).unwrap());
+    }
+
+    /// What runs after `edit`, starting from a state where everything passed.
+    fn run_after(edit: impl FnOnce(&Repo)) -> Vec<String> {
+        let repo = workspace();
+        let db = Db::in_memory().unwrap();
+        pass_all(&repo, &db);
+        edit(&repo);
+        plan(&repo, &db).run.keys().cloned().collect()
     }
 
     #[test]
@@ -348,10 +507,11 @@ mod tests {
         let repo = workspace();
         let db = Db::in_memory().unwrap();
         let plan = plan(&repo, &db);
-        assert_eq!(run(&plan), ["app", "core", "util"]);
+        assert_eq!(run(&plan), ALL);
         assert!(plan.run.values().all(|reason| *reason == Reason::Untested));
         assert!(plan.skipped.is_empty());
-        assert_eq!(plan.summary(), "Testing all 3 packages: none passed on a state in the history");
+        assert_eq!(plan.summary(), "Testing all 4 targets: none passed on a state in the history");
+        assert_eq!(plan.packages_to_build(), group(&["app", "core", "util"]));
     }
 
     #[test]
@@ -361,12 +521,67 @@ mod tests {
         pass_all(&repo, &db);
         let plan = plan(&repo, &db);
         assert!(plan.run.is_empty());
-        assert_eq!(skipped(&plan), ["app", "core", "util"]);
-        assert_eq!(plan.summary(), "Nothing to test: 3 packages unchanged since the last run");
+        assert_eq!(skipped(&plan), ALL);
+        assert_eq!(plan.summary(), "Nothing to test: 4 targets unchanged since the last run");
+        assert!(plan.packages_to_build().is_empty());
     }
 
     #[test]
-    fn a_change_runs_the_package_and_those_that_depend_on_it() {
+    fn a_library_runs_its_package_and_those_that_depend_on_it() {
+        let changed = run_after(|repo| repo.write("core/src/lib.rs", "pub fn changed() {}\n"));
+        assert_eq!(changed, ["app", "app::api", "core"]);
+        let changed = run_after(|repo| repo.write("app/src/lib.rs", "pub fn changed() {}\n"));
+        assert_eq!(changed, ["app", "app::api"]);
+        let changed = run_after(|repo| repo.write("util/src/lib.rs", "pub fn changed() {}\n"));
+        assert_eq!(changed, ["util"]);
+    }
+
+    #[test]
+    fn an_integration_test_runs_alone() {
+        let changed = run_after(|repo| repo.write("app/tests/api.rs", "mod common;\n"));
+        assert_eq!(changed, ["app::api"]);
+        // Also for a file that it includes with `mod`.
+        let changed = run_after(|repo| repo.write("app/tests/common/mod.rs", "// changed\n"));
+        assert_eq!(changed, ["app::api"]);
+    }
+
+    #[test]
+    fn a_manifest_runs_its_package_and_those_that_depend_on_it() {
+        let manifest = "[package]\nname = \"core\"\nversion = \"0.2.0\"\nedition = \"2021\"\n";
+        let changed = run_after(|repo| repo.write("core/Cargo.toml", manifest));
+        assert_eq!(changed, ["app", "app::api", "core"]);
+    }
+
+    #[test]
+    fn a_file_that_is_no_source_goes_by_its_directory() {
+        // Data next to the tests of `app`: nothing says who reads it.
+        let changed = run_after(|repo| repo.write("app/tests/data/sample.json", "[]\n"));
+        assert_eq!(changed, ["app", "app::api"]);
+        // In `core`, that is `core` and what is built with it.
+        let changed = run_after(|repo| repo.write("core/README.md", "# core\n"));
+        assert_eq!(changed, ["app", "app::api", "core"]);
+        // A new source file is not known either, until something uses it.
+        let changed = run_after(|repo| repo.write("util/src/new.rs", "// new\n"));
+        assert_eq!(changed, ["util"]);
+    }
+
+    #[test]
+    fn a_file_in_no_package_and_the_workspace_manifest_run_everything() {
+        let changed = run_after(|repo| repo.write("README.md", "hello\n"));
+        assert_eq!(changed, ALL);
+        let manifest = "[workspace]\nresolver = \"3\"\nmembers = [\"core\", \"app\", \"util\"]\n";
+        let repo = workspace();
+        let db = Db::in_memory().unwrap();
+        pass_all(&repo, &db);
+        repo.write("Cargo.toml", manifest);
+        let plan = plan(&repo, &db);
+        assert_eq!(run(&plan), ALL);
+        assert_eq!(plan.run["app"], Reason::Everything("Cargo.toml".to_string()));
+        assert_eq!(plan.summary(), "Testing all 4 targets: Cargo.toml changed");
+    }
+
+    #[test]
+    fn a_change_and_its_undoing() {
         let repo = workspace();
         let db = Db::in_memory().unwrap();
         pass_all(&repo, &db);
@@ -375,20 +590,20 @@ mod tests {
         repo.write("util/src/lib.rs", "pub fn changed() {}\n");
         let first = plan(&repo, &db);
         assert_eq!(run(&first), ["util"]);
-        assert_eq!(skipped(&first), ["app", "core"]);
+        assert_eq!(skipped(&first), ["app", "app::api", "core"]);
         assert_eq!(
             first.summary(),
-            format!("Testing 1 of 3 packages: util (2 unchanged since {head})")
+            format!("Testing 1 of 4 targets: util (3 unchanged since {head})")
         );
+        assert_eq!(first.packages_to_build(), group(&["util"]));
 
         repo.write("core/src/lib.rs", "pub fn changed() {}\n");
-        let second = plan(&repo, &db);
-        assert_eq!(run(&second), ["app", "core", "util"]);
+        assert_eq!(run(&plan(&repo, &db)), ALL);
 
         // Undoing the change to `util` leaves only `core` and what uses it.
         repo.write("util/src/lib.rs", "pub fn f() {}\n");
         let third = plan(&repo, &db);
-        assert_eq!(run(&third), ["app", "core"]);
+        assert_eq!(run(&third), ["app", "app::api", "core"]);
         assert_eq!(skipped(&third), ["util"]);
     }
 
@@ -397,12 +612,12 @@ mod tests {
         let repo = workspace();
         let db = Db::in_memory().unwrap();
         pass_all(&repo, &db);
-        repo.write("app/src/lib.rs", "pub fn committed() {}\n");
+        repo.write("app/tests/api.rs", "mod common;\n// committed\n");
         repo.commit();
-        repo.write("util/tests/new.rs", "#[test]\nfn new() {}\n");
+        repo.write("util/src/lib.rs", "pub fn dirty() {}\n");
         let plan = plan(&repo, &db);
-        assert_eq!(run(&plan), ["app", "util"]);
-        assert_eq!(skipped(&plan), ["core"]);
+        assert_eq!(run(&plan), ["app::api", "util"]);
+        assert_eq!(skipped(&plan), ["app", "core"]);
         assert_eq!(plan.skipped["core"].distance, 1);
     }
 
@@ -413,15 +628,35 @@ mod tests {
         pass_all(&repo, &db);
         repo.write("core/src/lib.rs", "pub fn changed() {}\n");
         let first = plan(&repo, &db);
-        assert_eq!(run(&first), ["app", "core"]);
-        // `core` passes, `app` fails.
-        assert!(first.record(&db, &set(&["core"])).unwrap());
+        assert_eq!(run(&first), ["app", "app::api", "core"]);
+        // `core` and `app` pass, the integration test fails.
+        assert!(first.record(&db, &passing(&["core", "app"])).unwrap());
         let second = plan(&repo, &db);
-        assert_eq!(run(&second), ["app"]);
-        assert_eq!(second.run["app"], Reason::Affected);
+        assert_eq!(run(&second), ["app::api"]);
+        assert_eq!(second.run["app::api"], Reason::Affected);
         // `util` was skipped, and moved on to the new state with the others.
-        assert_eq!(skipped(&second), ["core", "util"]);
+        assert_eq!(skipped(&second), ["app", "core", "util"]);
         assert!(second.skipped.values().all(|baseline| baseline.commit.is_none()));
+    }
+
+    #[test]
+    fn skipped_targets_keep_their_inputs() {
+        let repo = workspace();
+        let db = Db::in_memory().unwrap();
+        pass_all(&repo, &db);
+        // Two runs that skip `util`, each on a new state.
+        for content in ["pub fn one() {}\n", "pub fn two() {}\n"] {
+            repo.write("core/src/lib.rs", content);
+            let plan = plan(&repo, &db);
+            assert_eq!(skipped(&plan), ["util"]);
+            assert!(plan.record(&db, &passing(&["core", "app", "app::api"])).unwrap());
+        }
+        repo.commit();
+        // What `util` is built from is still known.
+        repo.write("util/src/lib.rs", "pub fn changed() {}\n");
+        let after = plan(&repo, &db);
+        assert_eq!(run(&after), ["util"]);
+        assert_eq!(after.run["util"], Reason::Affected);
     }
 
     #[test]
@@ -432,23 +667,121 @@ mod tests {
         pass_all(&repo, &db);
         repo.commit();
         repo.write("util/src/lib.rs", "pub fn later() {}\n");
-        let plan = plan(&repo, &db);
-        assert_eq!(run(&plan), ["util"]);
+        assert_eq!(run(&plan(&repo, &db)), ["util"]);
     }
 
     #[test]
-    fn the_manifest_of_the_workspace_runs_everything() {
+    fn inputs_are_those_of_the_baseline() {
         let repo = workspace();
         let db = Db::in_memory().unwrap();
         pass_all(&repo, &db);
-        repo.write(
-            "Cargo.toml",
-            "[workspace]\nresolver = \"3\"\nmembers = [\"core\", \"app\", \"util\"]\n",
-        );
+        // `util` gets a second source file and passes with it, then that
+        // state is committed.
+        repo.write("util/src/lib.rs", "mod extra;\npub fn f() {}\n");
+        repo.write("util/src/extra.rs", "// extra\n");
+        let mut with_extra = inputs_of("util");
+        with_extra.insert("own".into(), group(&["util/src/lib.rs", "util/src/extra.rs"]));
+        let passed = BTreeMap::from([("util".to_string(), with_extra)]);
+        assert!(plan(&repo, &db).record(&db, &passed).unwrap());
+        repo.commit();
+        // A change to the new file is a change to `util` now.
+        repo.write("util/src/extra.rs", "// changed\n");
         let plan = plan(&repo, &db);
-        assert_eq!(run(&plan), ["app", "core", "util"]);
-        assert_eq!(plan.run["app"], Reason::Everything("Cargo.toml".to_string()));
-        assert_eq!(plan.summary(), "Testing all 3 packages: Cargo.toml changed");
+        assert_eq!(run(&plan), ["util"]);
+        assert_eq!(
+            plan.details["util"].changes,
+            [("util/src/extra.rs".to_string(), "own".to_string())]
+        );
+    }
+
+    #[test]
+    fn inputs_come_from_what_the_build_read() {
+        let repo = workspace();
+        repo.write(
+            "core/build.rs",
+            "fn main() {\n    println!(\"cargo:rerun-if-changed=schema.txt\");\n    println!(\"cargo:rerun-if-env-changed=SMARTEST_TEST_MODE\");\n}\n",
+        );
+        repo.write("core/schema.txt", "v1\n");
+        repo.write("core/data.txt", "data\n");
+        repo.write(
+            "core/src/lib.rs",
+            "pub fn f() -> &'static str {\n    include_str!(\"../data.txt\")\n}\n",
+        );
+        let db = Db::in_memory().unwrap();
+        let plan = plan(&repo, &db);
+        let manifest = repo.0.join("Cargo.toml");
+        let opts = crate::discover::CargoOpts {
+            manifest_path: Some(&manifest),
+            packages: &[],
+            release: false,
+        };
+        let inputs = plan.inputs(&crate::discover::build(&opts).unwrap());
+        assert_eq!(inputs.keys().map(String::as_str).collect::<Vec<_>>(), ALL);
+
+        let core = &inputs["core"];
+        assert_eq!(core.keys().map(String::as_str).collect::<Vec<_>>(), ["own", "package:core"]);
+        assert_eq!(core["own"], group(&["core/data.txt", "core/src/lib.rs"]));
+        assert_eq!(
+            core["package:core"],
+            group(&[
+                "core/Cargo.toml",
+                "core/build.rs",
+                "core/schema.txt",
+                "env:SMARTEST_TEST_MODE"
+            ])
+        );
+
+        let api = &inputs["app::api"];
+        assert_eq!(
+            api.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["lib:app", "lib:core", "own", "package:app", "package:core"]
+        );
+        assert_eq!(api["own"], group(&["app/tests/api.rs", "app/tests/common/mod.rs"]));
+        assert_eq!(api["lib:app"], group(&["app/src/lib.rs"]));
+        assert_eq!(api["lib:core"], core["own"]);
+        assert_eq!(api["package:core"], core["package:core"]);
+        assert_eq!(inputs["util"]["own"], group(&["util/src/lib.rs"]));
+    }
+
+    #[test]
+    fn a_directory_as_input_covers_what_is_in_it() {
+        let repo = workspace();
+        let db = Db::in_memory().unwrap();
+        // The build script of `util` reads a directory in `app`.
+        let mut passed = passing(&ALL);
+        let util = passed.get_mut("util").unwrap();
+        util.get_mut("package:util").unwrap().insert("app/tests/data/".to_string());
+        assert!(plan(&repo, &db).record(&db, &passed).unwrap());
+        repo.write("app/tests/data/new.json", "{}\n");
+        let plan = plan(&repo, &db);
+        // A new file also counts for the package it is in.
+        assert_eq!(run(&plan), ["app", "app::api", "util"]);
+        assert_eq!(
+            plan.details["util"].changes,
+            [("app/tests/data/new.json".to_string(), "package:util".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_variable_read_at_compile_time_is_an_input() {
+        let repo = workspace();
+        let db = Db::in_memory().unwrap();
+        let mut passed = passing(&ALL);
+        let path = std::env::var("PATH").unwrap();
+        let own = passed.get_mut("core").unwrap().get_mut("own").unwrap();
+        own.insert(format!("env:PATH={path}"));
+        assert!(plan(&repo, &db).record(&db, &passed).unwrap());
+        assert!(plan(&repo, &db).run.is_empty());
+
+        // The same, with a value that it does not have now.
+        db.clear_tests(None).unwrap();
+        let own = passed.get_mut("core").unwrap().get_mut("own").unwrap();
+        own.clear();
+        own.insert("env:PATH=/somewhere/else".to_string());
+        assert!(plan(&repo, &db).record(&db, &passed).unwrap());
+        let plan = plan(&repo, &db);
+        assert_eq!(run(&plan), ["core"]);
+        assert_eq!(plan.details["core"].changes, [("env PATH".to_string(), "own".to_string())]);
     }
 
     #[test]
@@ -458,22 +791,22 @@ mod tests {
         pass_all(&repo, &db);
         repo.write("core/src/lib.rs", "pub fn changed() {}\n");
         let chosen = plan_for(&repo, &db, &["app", "util"]);
-        assert_eq!(run(&chosen), ["app"]);
+        assert_eq!(run(&chosen), ["app", "app::api"]);
         assert_eq!(skipped(&chosen), ["util"]);
         let selection = ["nope".to_string()];
         assert!(Plan::new(Some(&repo.0.join("Cargo.toml")), "dev", &selection, &db).is_err());
     }
 
     #[test]
-    fn a_package_that_was_only_selected_once_has_its_own_baseline() {
+    fn a_target_that_was_only_selected_once_has_its_own_baseline() {
         let repo = workspace();
         let db = Db::in_memory().unwrap();
         let only = plan_for(&repo, &db, &["util"]);
-        assert!(only.record(&db, &set(&["util"])).unwrap());
+        assert!(only.record(&db, &passing(&["util"])).unwrap());
         let all = plan(&repo, &db);
-        assert_eq!(run(&all), ["app", "core"]);
+        assert_eq!(run(&all), ["app", "app::api", "core"]);
         assert_eq!(skipped(&all), ["util"]);
-        let line = "Testing 2 of 3 packages: app, core (1 unchanged since the last run)";
+        let line = "Testing 3 of 4 targets: app, app::api, core (1 unchanged since the last run)";
         assert_eq!(all.summary(), line);
     }
 
@@ -483,7 +816,7 @@ mod tests {
         let db = Db::in_memory().unwrap();
         pass_all(&repo, &db);
         let release = Plan::new(Some(&repo.0.join("Cargo.toml")), "release", &[], &db).unwrap();
-        assert_eq!(run(&release), ["app", "core", "util"]);
+        assert_eq!(run(&release), ALL);
     }
 
     #[test]
@@ -493,18 +826,21 @@ mod tests {
         let plan = plan(&repo, &db);
         // An edit while the tests ran.
         repo.write("core/src/lib.rs", "pub fn edited_meanwhile() {}\n");
-        assert!(!plan.record(&db, &set(&["app", "core", "util"])).unwrap());
+        assert!(!plan.record(&db, &passing(&ALL)).unwrap());
         assert!(db.tested(&plan.context).unwrap().is_empty());
     }
 
     #[test]
-    fn only_packages_of_the_plan_are_remembered() {
+    fn a_target_without_its_file_lists_counts_as_untested() {
         let repo = workspace();
         let db = Db::in_memory().unwrap();
-        let plan = plan_for(&repo, &db, &["util"]);
-        assert!(plan.record(&db, &set(&["util", "core", "stranger"])).unwrap());
-        let tested = db.tested(&plan.context).unwrap();
-        assert_eq!(tested[&plan.tree.to_string()], ["util".to_string()].into_iter().collect());
+        let plan_before = plan(&repo, &db);
+        let tree = plan_before.tree.to_string();
+        db.record_tested(&plan_before.context, &tree, "core", r#"{"own":"missing"}"#).unwrap();
+        db.record_tested(&plan_before.context, &tree, "util", "not json").unwrap();
+        let after = plan(&repo, &db);
+        assert_eq!(after.run["core"], Reason::Untested);
+        assert_eq!(after.run["util"], Reason::Untested);
     }
 
     #[test]
@@ -523,32 +859,36 @@ mod tests {
         let repo = workspace();
         let db = Db::in_memory().unwrap();
         assert_eq!(
-            plan(&repo, &db).explain("app").unwrap(),
-            "app: tested\n  baseline: none: it did not pass on any state in the history"
+            plan(&repo, &db).explain("core").unwrap(),
+            "core: tested\n  baseline: none: it did not pass on any state in the history"
         );
         pass_all(&repo, &db);
         let head = repo.git(&["rev-parse", "--short=7", "HEAD"]);
         assert_eq!(
-            plan(&repo, &db).explain("app").unwrap(),
-            "app: skipped\n  baseline: the working tree as it is\n  nothing that it depends on changed since"
+            plan(&repo, &db).explain("core").unwrap(),
+            "core: skipped\n  baseline: the working tree as it is\n  none of its inputs changed since"
         );
 
         repo.write("core/src/lib.rs", "pub fn changed() {}\n");
-        repo.write("core/src/more.rs", "// more\n");
-        repo.write("util/src/lib.rs", "pub fn changed() {}\n");
+        repo.write("app/tests/data/sample.json", "[]\n");
         let changed = plan(&repo, &db);
         assert_eq!(
-            changed.explain("app").unwrap(),
+            changed.explain("app::api").unwrap(),
             format!(
-                "app: tested\n  baseline: {head} (HEAD)\n  changed since:\n    core/src/lib.rs (core)\n    core/src/more.rs (core)\n  depends on: app -> core"
+                "app::api: tested\n  baseline: {head} (HEAD)\n  changed since:\n    app/tests/data/sample.json (in app)\n    core/src/lib.rs (lib:core)"
             )
         );
         assert_eq!(
             changed.explain("core").unwrap(),
             format!(
-                "core: tested\n  baseline: {head} (HEAD)\n  changed since:\n    core/src/lib.rs (core)\n    core/src/more.rs (core)"
+                "core: tested\n  baseline: {head} (HEAD)\n  changed since:\n    core/src/lib.rs (own)"
             )
         );
+        // The name of a package stands for all of its targets.
+        let app = changed.explain("app").unwrap();
+        assert!(app.starts_with("app: tested\n"), "{app}");
+        let both = changed.explain("util").unwrap();
+        assert!(both.starts_with("util: skipped\n"), "{both}");
         assert!(changed.explain("nope").is_err());
 
         repo.commit();
@@ -556,20 +896,20 @@ mod tests {
         assert_eq!(
             plan(&repo, &db).explain("util").unwrap(),
             format!(
-                "util: tested\n  baseline: {head} (1 commit back)\n  changed since: README.md, which may matter to every package"
+                "util: tested\n  baseline: {head} (1 commit back)\n  changed since: README.md, which may matter to every target"
             )
         );
     }
 
     #[test]
-    fn one_package_reads_right() {
+    fn one_target_reads_right() {
         let repo = workspace();
         let db = Db::in_memory().unwrap();
         let only = plan_for(&repo, &db, &["util"]);
-        assert_eq!(only.summary(), "Testing the package: none passed on a state in the history");
-        assert!(only.record(&db, &set(&["util"])).unwrap());
+        assert_eq!(only.summary(), "Testing the target: none passed on a state in the history");
+        assert!(only.record(&db, &passing(&["util"])).unwrap());
         let again = plan_for(&repo, &db, &["util"]);
-        assert_eq!(again.summary(), "Nothing to test: 1 package unchanged since the last run");
+        assert_eq!(again.summary(), "Nothing to test: 1 target unchanged since the last run");
     }
 
     #[test]
@@ -579,7 +919,7 @@ mod tests {
         pass_all(&repo, &db);
         let mut plan = plan(&repo, &db);
         plan.run_all();
-        assert_eq!(run(&plan), ["app", "core", "util"]);
+        assert_eq!(run(&plan), ALL);
         assert!(plan.skipped.is_empty());
     }
 }

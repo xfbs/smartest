@@ -22,6 +22,23 @@ pub struct Package {
     /// The packages in the repository that it depends on, of any kind:
     /// normal, dev and build.
     pub dependencies: BTreeSet<String>,
+    /// Those of them that a package using this one gets as well: all but
+    /// the dev-dependencies.
+    pub links: BTreeSet<String>,
+    /// Its targets that have tests.
+    pub targets: Vec<Target>,
+    /// Whether it has a library.
+    pub library: bool,
+}
+
+/// A cargo target that is built into a test binary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    /// The name of the test binary, see `discover::binary_id`.
+    pub id: String,
+    /// `lib`, `bin` or `test`.
+    pub kind: String,
+    pub name: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -33,6 +50,7 @@ pub struct Workspace {
 }
 
 /// What a set of changed files touches.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Modified {
     /// The changed files belong to these packages.
@@ -49,7 +67,7 @@ fn within(path: &[u8], dir: &str) -> bool {
 
 impl Workspace {
     /// Whether `path` is a file that changes the build of every package.
-    fn is_global(&self, path: &[u8]) -> bool {
+    pub fn is_global(&self, path: &[u8]) -> bool {
         let manifest = [self.root.as_bytes(), b"Cargo.toml"].join(&b'/');
         if path == manifest.strip_prefix(b"/").unwrap_or(&manifest) {
             return true;
@@ -76,6 +94,7 @@ impl Workspace {
 
     /// The packages that the changed files belong to. A file that belongs to
     /// none of them may be read by any of them, so it stands for everything.
+    #[cfg(test)]
     pub fn modified<'a>(&self, changed: impl IntoIterator<Item = &'a [u8]>) -> Modified {
         let mut packages = BTreeSet::new();
         for path in changed {
@@ -90,49 +109,18 @@ impl Workspace {
         Modified::Packages(packages)
     }
 
-    /// The modified packages and every package that depends on one of them,
-    /// directly or through others.
-    pub fn affected(&self, modified: &BTreeSet<String>) -> BTreeSet<String> {
-        let mut affected: BTreeSet<String> =
-            modified.iter().filter(|name| self.packages.contains_key(*name)).cloned().collect();
-        loop {
-            let more: Vec<String> = self
-                .packages
-                .iter()
-                .filter(|(name, package)| {
-                    !affected.contains(*name) && !package.dependencies.is_disjoint(&affected)
-                })
-                .map(|(name, _)| name.clone())
-                .collect();
-            if more.is_empty() {
-                return affected;
+    /// The packages whose code is built into the tests of `package`: itself,
+    /// what it depends on in any way, and what those need in turn.
+    pub fn closure(&self, package: &str) -> BTreeSet<String> {
+        let mut closure = BTreeSet::from([package.to_string()]);
+        let Some(start) = self.packages.get(package) else { return closure };
+        let mut pending: Vec<&String> = start.dependencies.iter().collect();
+        while let Some(name) = pending.pop() {
+            if closure.insert(name.clone()) {
+                pending.extend(self.packages.get(name).into_iter().flat_map(|p| &p.links));
             }
-            affected.extend(more);
         }
-    }
-
-    /// The shortest way from `from` to one of `targets` along dependencies,
-    /// both ends included. Just `from` if it is one of them.
-    pub fn route(&self, from: &str, targets: &BTreeSet<String>) -> Option<Vec<String>> {
-        let mut routes = vec![vec![from.to_string()]];
-        let mut seen = BTreeSet::from([from.to_string()]);
-        while !routes.is_empty() {
-            let mut next = Vec::new();
-            for route in routes {
-                let last = route.last().expect("a route has a start");
-                if targets.contains(last) {
-                    return Some(route);
-                }
-                for dependency in self.packages.get(last).into_iter().flat_map(|p| &p.dependencies)
-                {
-                    if seen.insert(dependency.clone()) {
-                        next.push(route.iter().cloned().chain([dependency.clone()]).collect());
-                    }
-                }
-            }
-            routes = next;
-        }
-        None
+        closure
     }
 
     /// The names of the members of the workspace.
@@ -174,21 +162,48 @@ impl Workspace {
             let Some(dir) = Path::new(manifest).parent().and_then(relative) else {
                 continue;
             };
-            let dependencies = package["dependencies"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|dependency| dependency["path"].is_string())
-                .filter_map(|dependency| dependency["name"].as_str())
-                .map(String::from)
-                .collect();
+            let local = |dev: bool| -> BTreeSet<String> {
+                package["dependencies"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|dependency| dependency["path"].is_string())
+                    .filter(|dependency| dev || dependency["kind"] != "dev")
+                    .filter_map(|dependency| dependency["name"].as_str())
+                    .map(String::from)
+                    .collect()
+            };
+            let mut targets = Vec::new();
+            let mut library = false;
+            for target in package["targets"].as_array().into_iter().flatten() {
+                let kinds = target["kind"].as_array().map_or(&[][..], Vec::as_slice);
+                let kind = crate::discover::target_kind(kinds);
+                library |= kind == "lib";
+                let target_name = target["name"].as_str().unwrap_or_default();
+                if target["test"] == true && matches!(kind, "lib" | "bin" | "test") {
+                    targets.push(Target {
+                        id: crate::discover::binary_id(name, kind, target_name),
+                        kind: kind.to_string(),
+                        name: target_name.to_string(),
+                    });
+                }
+            }
             let member = package["id"].as_str().is_some_and(|id| members.contains(id));
-            packages.insert(name.to_string(), Package { dir, member, dependencies });
+            let package = Package {
+                dir,
+                member,
+                dependencies: local(true),
+                links: local(false),
+                targets,
+                library,
+            };
+            packages.insert(name.to_string(), package);
         }
         // A dependency that was left out cannot be followed.
         let known: BTreeSet<String> = packages.keys().cloned().collect();
         for package in packages.values_mut() {
             package.dependencies.retain(|name| known.contains(name));
+            package.links.retain(|name| known.contains(name));
         }
         Ok(Workspace { root, packages })
     }
@@ -222,8 +237,13 @@ mod tests {
     /// A workspace at `root` from (name, directory, dependencies).
     fn workspace(root: &str, packages: &[(&str, &str, &[&str])]) -> Workspace {
         let packages = packages.iter().map(|(name, dir, dependencies)| {
-            let package =
-                Package { dir: dir.to_string(), member: true, dependencies: set(dependencies) };
+            let package = Package {
+                dir: dir.to_string(),
+                member: true,
+                dependencies: set(dependencies),
+                links: set(dependencies),
+                ..Default::default()
+            };
             (name.to_string(), package)
         });
         Workspace { root: root.to_string(), packages: packages.collect() }
@@ -353,45 +373,23 @@ mod tests {
     }
 
     #[test]
-    fn affected_are_the_modified_and_all_that_depend_on_them() {
-        let workspace = layered();
-        assert_eq!(workspace.affected(&set(&[])), set(&[]));
-        assert_eq!(workspace.affected(&set(&["cli"])), set(&["cli"]));
-        assert_eq!(workspace.affected(&set(&["app"])), set(&["app", "cli"]));
-        assert_eq!(workspace.affected(&set(&["util"])), set(&["util", "app", "cli"]));
-        assert_eq!(workspace.affected(&set(&["core"])), set(&["core", "app", "cli"]));
-        assert_eq!(
-            workspace.affected(&set(&["core", "util"])),
-            set(&["core", "util", "app", "cli"])
+    fn closure_follows_dev_dependencies_one_step_only() {
+        // `top` tests with `helper`, which tests with `fixtures` itself.
+        let mut workspace = workspace(
+            "",
+            &[
+                ("top", "top", &["base", "helper"]),
+                ("base", "base", &["deep"]),
+                ("deep", "deep", &[]),
+                ("helper", "helper", &["fixtures"]),
+                ("fixtures", "fixtures", &[]),
+            ],
         );
-    }
-
-    #[test]
-    fn route_is_the_shortest_way_along_dependencies() {
-        let workspace = layered();
-        let route = |from: &str, targets: &[&str]| workspace.route(from, &set(targets));
-        assert_eq!(route("core", &["core"]), Some(vec!["core".to_string()]));
-        assert_eq!(route("cli", &["core"]), Some(vec!["cli".into(), "app".into(), "core".into()]));
-        assert_eq!(route("cli", &["core", "app"]), Some(vec!["cli".into(), "app".into()]));
-        assert_eq!(route("core", &["cli"]), None);
-        assert_eq!(route("util", &[]), None);
-        // A cycle does not keep it going forever.
-        let cyclic = workspace_of(&[("a", &["b"]), ("b", &["a"]), ("c", &[])]);
-        assert_eq!(cyclic.route("a", &set(&["c"])), None);
-    }
-
-    fn workspace_of(packages: &[(&str, &[&str])]) -> Workspace {
-        let packages: Vec<(&str, &str, &[&str])> =
-            packages.iter().map(|(name, dependencies)| (*name, *name, *dependencies)).collect();
-        workspace("", &packages)
-    }
-
-    #[test]
-    fn affected_copes_with_cycles_and_unknown_names() {
-        // A dev-dependency can point back at a package that depends on this one.
-        let workspace = workspace("", &[("a", "a", &["b"]), ("b", "b", &["a"]), ("c", "c", &[])]);
-        assert_eq!(workspace.affected(&set(&["a"])), set(&["a", "b"]));
-        assert_eq!(workspace.affected(&set(&["gone"])), set(&[]));
+        workspace.packages.get_mut("helper").unwrap().links.clear();
+        assert_eq!(workspace.closure("top"), set(&["top", "base", "deep", "helper"]));
+        assert_eq!(workspace.closure("helper"), set(&["helper", "fixtures"]));
+        assert_eq!(workspace.closure("deep"), set(&["deep"]));
+        assert_eq!(workspace.closure("unknown"), set(&["unknown"]));
     }
 
     fn sample_metadata() -> Value {
@@ -404,6 +402,15 @@ mod tests {
                     "id": "path+file:///repo/backend/api#0.1.0",
                     "source": null,
                     "manifest_path": "/repo/backend/api/Cargo.toml",
+                    "targets": [
+                        { "kind": ["lib"], "name": "api", "test": true },
+                        { "kind": ["bin"], "name": "server", "test": true },
+                        { "kind": ["bin"], "name": "untested", "test": false },
+                        { "kind": ["test"], "name": "http", "test": true },
+                        { "kind": ["example"], "name": "demo", "test": false },
+                        { "kind": ["bench"], "name": "speed", "test": false },
+                        { "kind": ["custom-build"], "name": "build-script-build", "test": false }
+                    ],
                     "dependencies": [
                         { "name": "db", "kind": null, "path": "/repo/backend/db" },
                         { "name": "serde", "kind": null },
@@ -459,9 +466,17 @@ mod tests {
         assert!(!workspace.packages["fixtures"].member);
         // Dependencies of every kind, as far as they are in the repository.
         assert_eq!(workspace.packages["api"].dependencies, set(&["db", "fixtures"]));
+        // A package that uses `api` does not get its dev-dependencies.
+        assert_eq!(workspace.packages["api"].links, set(&["db"]));
+        // The targets with tests, by the name of their test binary.
+        let ids: Vec<&str> =
+            workspace.packages["api"].targets.iter().map(|target| target.id.as_str()).collect();
+        assert_eq!(ids, ["api", "api::server", "api::http"]);
+        assert!(workspace.packages["api"].library);
+        assert!(!workspace.packages["db"].library);
         // A change to the package by path reaches the member that uses it.
         assert_eq!(modified(&workspace, &["shared/fixtures/data.json"]), packages(&["fixtures"]));
-        assert_eq!(workspace.affected(&set(&["fixtures"])), set(&["fixtures", "api"]));
+        assert!(workspace.closure("api").contains("fixtures"));
     }
 
     #[test]

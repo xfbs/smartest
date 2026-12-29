@@ -4,6 +4,7 @@ mod context;
 mod db;
 mod discover;
 mod impact;
+mod inputs;
 mod sched;
 mod tree;
 mod ui;
@@ -13,8 +14,9 @@ use changed::Plan;
 use clap::Parser;
 use db::{Db, Estimate, Record};
 use discover::{CargoOpts, TestBinary, TestCase};
+use inputs::Inputs;
 use sched::{Budget, Used};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -84,7 +86,7 @@ struct Cli {
 enum Command {
     /// Build and run tests (the default when no subcommand is given)
     Run(RunArgs),
-    /// Say why a package is tested or skipped
+    /// Say why a test target is tested or skipped
     Explain(ExplainArgs),
     /// Manage what smartest remembers between runs
     Cache {
@@ -98,7 +100,7 @@ enum CacheAction {
     /// Forget how long the tests of this project take and how much CPU and
     /// memory they use
     ClearTiming(ClearArgs),
-    /// Forget which packages of this project passed on which state, so that
+    /// Forget which targets of this project passed on which state, so that
     /// all are tested again
     ClearTests(ClearArgs),
 }
@@ -112,7 +114,9 @@ struct ClearArgs {
 
 #[derive(clap::Args)]
 struct ExplainArgs {
-    /// Name of a package in the workspace
+    /// Name of a test target such as `app::api`, or of a package for all
+    /// of its targets
+    #[arg(value_name = "NAME")]
     package: String,
     #[arg(long)]
     manifest_path: Option<PathBuf>,
@@ -131,7 +135,7 @@ struct RunArgs {
     packages: Vec<String>,
     #[arg(long)]
     release: bool,
-    /// Test all packages. By default, the packages that did not change since
+    /// Test everything. By default, the targets that did not change since
     /// their tests last passed are skipped, see docs/changed.md. A test
     /// filter, --ignored and --include-ignored turn the skipping off as well.
     #[arg(long)]
@@ -368,9 +372,9 @@ fn run(args: &RunArgs) -> Result<u8> {
     let profile = if args.release { "release" } else { "dev" };
     let db = Db::open()?;
     // Every run takes part in the bookkeeping, also when it skips nothing.
-    // Results only count for a package when all of its tests ran.
+    // Results only count for a target when all of its tests ran.
     let complete = args.filters.is_empty() && !args.ignored;
-    // A package that passed says nothing about its ignored tests, and
+    // A target that passed says nothing about its ignored tests, and
     // whoever names a test wants to see it run.
     let skipping = !args.force_all && complete && !args.include_ignored;
     let manifest = args.manifest_path.as_deref();
@@ -390,11 +394,13 @@ fn run(args: &RunArgs) -> Result<u8> {
         } else {
             eprintln!("{}", plan.summary());
             if plan.run.is_empty() {
-                plan.record(&db, &BTreeSet::new())?;
+                plan.record(&db, &BTreeMap::new())?;
                 return Ok(0);
             }
             if !plan.skipped.is_empty() {
-                packages = plan.run.keys().cloned().collect();
+                // cargo builds by package: the other targets of these
+                // packages are built too, but not run.
+                packages = plan.packages_to_build().into_iter().collect();
             }
         }
     }
@@ -403,9 +409,19 @@ fn run(args: &RunArgs) -> Result<u8> {
         packages: &packages,
         release: args.release,
     };
-    let (binaries, workspace_root) = discover::build(&opts)?;
-    let project = context::project(&workspace_root);
-    let mut tests = discover::list(&binaries);
+    let build = discover::build(&opts)?;
+    let binaries = &build.binaries;
+    let project = context::project(&build.root);
+    let mut tests = discover::list(binaries);
+    if let Some(plan) = plan.as_ref().filter(|_| skipping) {
+        tests.retain(|test| plan.run.contains_key(&binaries[test.binary].id));
+    }
+    // What the targets that pass were built from, for the next run.
+    let built = |plan: &Plan, failed: &BTreeSet<&str>| -> BTreeMap<String, Inputs> {
+        let mut inputs = plan.inputs(&build);
+        inputs.retain(|id, _| plan.run.contains_key(id) && !failed.contains(id.as_str()));
+        inputs
+    };
     let label = |test: &TestCase| format!("{} {}", binaries[test.binary].id, test.name);
     if !args.filters.is_empty() {
         tests
@@ -420,10 +436,10 @@ fn run(args: &RunArgs) -> Result<u8> {
         count => format!(", {count} ignored"),
     };
     if tests.is_empty() {
-        // Changed packages without tests have nothing that could fail.
+        // Changed targets without tests have nothing that could fail.
         if let Some(plan) = plan.as_ref().filter(|_| skipping) {
-            plan.record(&db, &plan.run.keys().cloned().collect())?;
-            eprintln!("No tests in the packages that changed{skipped_note}");
+            plan.record(&db, &built(plan, &BTreeSet::new()))?;
+            eprintln!("No tests in the targets that changed{skipped_note}");
             return Ok(0);
         }
         bail!("no tests to run{skipped_note}");
@@ -806,16 +822,9 @@ fn run(args: &RunArgs) -> Result<u8> {
         peak_concurrency,
     );
     if let Some(plan) = &plan {
-        let failed: BTreeSet<&str> = failures
-            .iter()
-            .map(|failure| binaries[tests[failure.0].binary].package.as_str())
-            .collect();
-        let passed: BTreeSet<String> = plan
-            .run
-            .keys()
-            .filter(|package| complete && !interrupted && !failed.contains(package.as_str()))
-            .cloned()
-            .collect();
+        let failed: BTreeSet<&str> =
+            failures.iter().map(|failure| binaries[tests[failure.0].binary].id.as_str()).collect();
+        let passed = if complete && !interrupted { built(plan, &failed) } else { BTreeMap::new() };
         let anything = !passed.is_empty() || !plan.skipped.is_empty();
         match plan.record(&db, &passed) {
             Ok(false) if anything => eprintln!(

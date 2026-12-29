@@ -25,20 +25,23 @@ cargo-delta works out which packages of a workspace a set of git changes
 affects. You give it a base branch, and it prints the packages to build and
 test, for use in CI pipelines.
 
-Smartest borrows the model: map changed files to packages, add every package
-that depends on them, and treat files such as the workspace manifest as a
-change to everything.
+Smartest borrows the model: map changed files to what is built from them, add
+everything that depends on that, and treat files such as the workspace
+manifest as a change to everything.
 
 What differs:
 
 - cargo-delta compares with a branch you name. Smartest remembers which state
-  each package last passed on and finds that state in the git history itself.
-  It works on a dirty working tree, and packages can have different baselines.
+  each test target last passed on and finds that state in the git history
+  itself. It works on a dirty working tree, and targets can have different
+  baselines.
 - cargo-delta selects packages for other commands. Smartest also runs the
   tests.
-- cargo-delta finds the files a package depends on by parsing its source, and
-  can scope a `Cargo.lock` change to the packages it concerns. Smartest goes
-  by directory for now, and reruns everything when `Cargo.lock` changes.
+- cargo-delta works by package and finds the files a package depends on by
+  parsing its source. Smartest works by test target (unit tests, each
+  integration test) and takes the files from what rustc reports after a build.
+- cargo-delta can scope a `Cargo.lock` change to the packages it concerns.
+  Smartest reruns everything when `Cargo.lock` changes, for now.
 
 ### [cargo-nextest](https://github.com/nextest-rs/nextest)
 

@@ -13,6 +13,10 @@ pub struct TestBinary {
     pub id: String,
     /// Name of the package the binary belongs to.
     pub package: String,
+    /// What the binary tests: `lib`, `bin` or `test`. With `target`, the
+    /// name of the cargo target, it identifies the target in its package.
+    pub kind: String,
+    pub target: String,
     pub path: PathBuf,
     /// Directory of the package's Cargo.toml; cargo runs tests from there.
     pub manifest_dir: PathBuf,
@@ -152,8 +156,60 @@ fn sysroot_libdir(dir: &Path) -> Option<PathBuf> {
     (output.status.success() && !path.trim().is_empty()).then(|| path.trim().into())
 }
 
+/// Something cargo compiled or found up to date: a library, a binary, a
+/// test binary or a build script.
+pub struct Artifact {
+    pub package: String,
+    /// `lib`, `bin`, `test`, `example` or `build`.
+    pub kind: String,
+    pub target: String,
+    /// Built with the test harness.
+    pub test: bool,
+    pub files: Vec<PathBuf>,
+}
+
+/// A build script that ran, now or in an earlier build.
+pub struct ScriptRun {
+    pub package: String,
+    pub out_dir: PathBuf,
+}
+
+pub struct Build {
+    pub binaries: Vec<TestBinary>,
+    /// The directory of the workspace.
+    pub root: PathBuf,
+    /// Everything that went into the binaries, to find their inputs.
+    pub artifacts: Vec<Artifact>,
+    pub scripts: Vec<ScriptRun>,
+}
+
+/// The kind of a cargo target, from the list cargo gives for it.
+pub fn target_kind(kinds: &[Value]) -> &'static str {
+    let is =
+        |wanted: &[&str]| kinds.iter().any(|kind| wanted.contains(&kind.as_str().unwrap_or("")));
+    if is(&["custom-build"]) {
+        "build"
+    } else if is(&["bin"]) {
+        "bin"
+    } else if is(&["test"]) {
+        "test"
+    } else if is(&["bench"]) {
+        "bench"
+    } else if is(&["example"]) {
+        "example"
+    } else {
+        "lib"
+    }
+}
+
+/// The name a test binary goes by: `package` for unit tests of the
+/// library, `package::target` for everything else.
+pub fn binary_id(package: &str, kind: &str, target: &str) -> String {
+    if kind == "lib" { package.to_string() } else { format!("{package}::{target}") }
+}
+
 /// Compile all test binaries. Cargo's own progress output goes to the terminal.
-pub fn build(opts: &CargoOpts) -> Result<(Vec<TestBinary>, PathBuf)> {
+pub fn build(opts: &CargoOpts) -> Result<Build> {
     let workspace = workspace(opts)?;
     let mut cmd = cargo();
     cmd.args(["test", "--no-run", "--message-format=json-render-diagnostics"]);
@@ -186,6 +242,30 @@ pub fn build(opts: &CargoOpts) -> Result<(Vec<TestBinary>, PathBuf)> {
     }
     let sysroot =
         sysroot_libdir(opts.manifest_path.and_then(|path| path.parent()).unwrap_or(Path::new(".")));
+    let package_name = |message: &Value| {
+        let id = message["package_id"].as_str().unwrap_or_default();
+        workspace.packages.get(id).map_or_else(|| id.to_string(), |package| package.name.clone())
+    };
+    let mut artifacts = Vec::new();
+    let mut scripts = Vec::new();
+    for message in &messages {
+        if message["reason"] == "compiler-artifact" {
+            let files = message["filenames"].as_array().into_iter().flatten();
+            artifacts.push(Artifact {
+                package: package_name(message),
+                kind: target_kind(message["target"]["kind"].as_array().map_or(&[], Vec::as_slice))
+                    .to_string(),
+                target: message["target"]["name"].as_str().unwrap_or_default().to_string(),
+                test: message["profile"]["test"] == true,
+                files: files.filter_map(Value::as_str).map(PathBuf::from).collect(),
+            });
+        } else if message["reason"] == "build-script-executed" {
+            scripts.push(ScriptRun {
+                package: package_name(message),
+                out_dir: message["out_dir"].as_str().unwrap_or_default().into(),
+            });
+        }
+    }
     messages.retain(|message| {
         message["reason"] == "compiler-artifact" && message["executable"].is_string()
     });
@@ -219,8 +299,7 @@ pub fn build(opts: &CargoOpts) -> Result<(Vec<TestBinary>, PathBuf)> {
         let package = known.map_or_else(|| package_id.to_string(), |package| package.name.clone());
         let target = message["target"]["name"].as_str().unwrap_or_default();
         let kinds = message["target"]["kind"].as_array().cloned().unwrap_or_default();
-        let is_lib =
-            kinds.iter().any(|k| matches!(k.as_str(), Some("lib" | "rlib" | "proc-macro")));
+        let kind = target_kind(&kinds);
         let manifest_dir = PathBuf::from(message["manifest_path"].as_str().unwrap_or_default())
             .parent()
             .map(PathBuf::from)
@@ -246,15 +325,17 @@ pub fn build(opts: &CargoOpts) -> Result<(Vec<TestBinary>, PathBuf)> {
             env.push((LIBRARY_PATH.into(), joined));
         }
         binaries.push(TestBinary {
-            id: if is_lib { package.clone() } else { format!("{package}::{target}") },
+            id: binary_id(&package, kind, target),
             package,
+            kind: kind.to_string(),
+            target: target.to_string(),
             path,
             manifest_dir,
             env,
         });
     }
     binaries.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok((binaries, workspace.root))
+    Ok(Build { binaries, root: workspace.root, artifacts, scripts })
 }
 
 /// A UUID that is the same for every test of this invocation.
