@@ -324,9 +324,13 @@ fn start(
         // Retries add to the same file: what any attempt used counts.
         tracer.apply(&mut cmd, &log.with_extension("trace"));
     }
-    cmd.args(["--exact", &test.name, "--nocapture"]).stdout(out.try_clone()?).stderr(out);
-    if test.ignored {
-        cmd.arg("--ignored");
+    cmd.stdout(out.try_clone()?).stderr(out);
+    // A harness of its own takes no arguments that are known.
+    if !test.whole {
+        cmd.args(["--exact", &test.name, "--nocapture"]);
+        if test.ignored {
+            cmd.arg("--ignored");
+        }
     }
     // Its own group, so that stopping the test also stops what it started.
     cmd.process_group(0);

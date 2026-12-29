@@ -30,6 +30,9 @@ pub struct TestCase {
     pub name: String,
     /// Marked `#[ignore]`: only runs when asked for.
     pub ignored: bool,
+    /// Not one test but the binary as a whole, run without arguments: it
+    /// has a harness of its own that does not list its tests.
+    pub whole: bool,
 }
 
 pub struct CargoOpts<'a> {
@@ -382,14 +385,46 @@ fn list_one(binary: &TestBinary, env: &Vars, ignored: bool) -> Result<Vec<String
         .collect())
 }
 
-/// List the tests in every binary, `#[ignore]`d ones included. Also
-/// returns the names of the binaries whose tests could not be listed:
-/// nothing is known about those.
+/// Whether the manifest `text` turns the test harness off for a target:
+/// `harness = false` in `[lib]`, or in the `[[bin]]` or `[[test]]` entry
+/// with the name of the target.
+pub fn custom_harness(text: &str, kind: &str, target: &str) -> bool {
+    let Ok(manifest) = text.parse::<toml::Table>() else { return false };
+    let off =
+        |entry: &toml::Value| entry.get("harness").and_then(toml::Value::as_bool) == Some(false);
+    match kind {
+        "lib" => manifest.get("lib").is_some_and(off),
+        "bin" | "test" => {
+            manifest.get(kind).and_then(toml::Value::as_array).into_iter().flatten().any(|entry| {
+                entry.get("name").and_then(toml::Value::as_str) == Some(target) && off(entry)
+            })
+        }
+        _ => false,
+    }
+}
+
+/// List the tests in every binary, `#[ignore]`d ones included. A binary
+/// with a harness of its own that lists nothing is one test as a whole.
+/// Also returns the names of the binaries whose tests could not be
+/// listed: nothing is known about those.
 pub fn list(binaries: &[TestBinary], env: &Vars) -> (Vec<TestCase>, BTreeSet<String>) {
     let mut tests = Vec::new();
     let mut unlisted = BTreeSet::new();
     for (index, binary) in binaries.iter().enumerate() {
-        let listed = list_one(binary, env, false).and_then(|all| {
+        let listed = list_one(binary, env, false);
+        if !matches!(&listed, Ok(names) if !names.is_empty()) {
+            let manifest = std::fs::read_to_string(binary.manifest_dir.join("Cargo.toml"));
+            if manifest.is_ok_and(|text| custom_harness(&text, &binary.kind, &binary.target)) {
+                tests.push(TestCase {
+                    binary: index,
+                    name: binary.target.clone(),
+                    ignored: false,
+                    whole: true,
+                });
+                continue;
+            }
+        }
+        let listed = listed.and_then(|all| {
             let ignored: HashSet<String> = list_one(binary, env, true)?.into_iter().collect();
             Ok(all.into_iter().map(|name| (ignored.contains(&name), name)).collect::<Vec<_>>())
         });
@@ -398,6 +433,7 @@ pub fn list(binaries: &[TestBinary], env: &Vars) -> (Vec<TestCase>, BTreeSet<Str
                 binary: index,
                 name,
                 ignored,
+                whole: false,
             })),
             Err(error) => {
                 eprintln!("warning: skipping {error:#}");
@@ -406,4 +442,39 @@ pub fn list(binaries: &[TestBinary], env: &Vars) -> (Vec<TestCase>, BTreeSet<Str
         }
     }
     (tests, unlisted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_harness_is_read_from_the_manifest() {
+        let manifest = r#"
+            [package]
+            name = "app"
+
+            [lib]
+            harness = false
+
+            [[test]]
+            name = "custom"
+            harness = false
+
+            [[test]]
+            name = "plain"
+
+            [[bin]]
+            name = "tool"
+            harness = true
+        "#;
+        assert!(custom_harness(manifest, "lib", "app"));
+        assert!(custom_harness(manifest, "test", "custom"));
+        assert!(!custom_harness(manifest, "test", "plain"));
+        // Found by cargo without an entry.
+        assert!(!custom_harness(manifest, "test", "other"));
+        assert!(!custom_harness(manifest, "bin", "tool"));
+        assert!(!custom_harness("[package]\nname = \"app\"\n", "lib", "app"));
+        assert!(!custom_harness("not a manifest", "lib", "app"));
+    }
 }

@@ -149,7 +149,7 @@ Otherwise the next state would find the baseline again, see no change, and skip
 a target that fails.
 
 **Nothing.** A target whose test binary could not be listed is never
-remembered.
+remembered, see [running.md](running.md).
 
 Consequences:
 

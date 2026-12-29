@@ -18,8 +18,11 @@ project.
    are not tested may be built too.
 3. It lists the tests of each test binary with `--list --format terse`, and
    again with `--ignored` to learn which are ignored.
-4. A binary that cannot be listed, such as one with `harness = false`, is
-   skipped with a warning. Its tests do not run.
+4. A target with `harness = false` in its manifest whose binary lists no
+   tests this way is one test as a whole, named after the target. Asking such
+   a binary for its list may already run it.
+5. Any other binary that cannot be listed is skipped with a warning. Its tests
+   do not run, and it is never remembered as passed.
 
 Doctests are not run.
 
@@ -35,7 +38,8 @@ Doctests are not run.
 ## One process per test
 
 Each test runs in a process of its own: the test binary with `--exact <path>
---nocapture`, and `--ignored` for an ignored test.
+--nocapture`, and `--ignored` for an ignored test. A binary that is one test
+as a whole runs without arguments.
 
 - The working directory is the directory of the package.
 - The process is the leader of a new process group.
