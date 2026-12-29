@@ -7,7 +7,7 @@ use crate::db::{Context, Db};
 use crate::discover::Build;
 use crate::impact::Workspace;
 use crate::inputs::{self, Inputs, LOCK, Roots, Units};
-use crate::{context, impact, trace, tree};
+use crate::{config, context, impact, trace, tree};
 use anyhow::{Context as _, Result, bail};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -128,7 +128,8 @@ impl Plan {
         let root = metadata["workspace_root"].as_str().context("no workspace_root")?;
         let manifest = Path::new(root).join("Cargo.toml");
         let repo = tree::open(Path::new(root))?;
-        let context = context::current(&manifest, profile, &context::Env::default())?;
+        let config = config::load(Path::new(root))?;
+        let context = context::current(&manifest, profile, &config.env)?;
         let repo_root = tree::root(&repo)?.canonicalize()?;
         let workspace = Workspace::from_metadata(&metadata, &repo_root)?;
         let roots = Roots { workspace: Path::new(root).canonicalize()?, repo: repo_root };
@@ -954,6 +955,34 @@ mod tests {
             plan.details["app"].changes,
             [("Cargo.lock".to_string(), "dependencies".to_string())]
         );
+    }
+
+    #[test]
+    fn the_config_file_reruns_everything() {
+        let changed =
+            run_watched_after(|repo| repo.write("smartest.toml", "[env]\npass = [\"A\"]\n"));
+        assert_eq!(changed, ALL);
+    }
+
+    #[test]
+    fn variables_that_the_config_file_names_are_part_of_the_context() {
+        let repo = workspace();
+        let db = Db::in_memory().unwrap();
+        let before = plan(&repo, &db).context;
+        // Set in every environment that tests run in.
+        repo.write(".config/smartest.toml", "[env]\nhash = [\"PATH\"]\n");
+        let after = plan(&repo, &db).context;
+        assert_ne!(before.env, after.env);
+        assert_eq!(Context { env: before.env.clone(), ..after }, before);
+    }
+
+    #[test]
+    fn a_broken_config_file_is_an_error() {
+        let repo = workspace();
+        repo.write("smartest.toml", "[env]\nhashed = []\n");
+        let error =
+            Plan::new(Some(&repo.0.join("Cargo.toml")), "dev", &[], &Db::in_memory().unwrap());
+        assert!(format!("{:#}", error.err().unwrap()).contains("unknown key hashed"));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 mod baseline;
 mod changed;
+mod config;
 mod context;
 mod db;
 mod discover;
@@ -431,7 +432,7 @@ fn run(args: &RunArgs) -> Result<u8> {
     let project = context::project(&build.root);
     // Tests only get the variables that are known not to matter, or to
     // matter in a way that is kept track of.
-    let (env, removed) = context::Env::default().filter(std::env::vars_os());
+    let (env, removed) = config::load(&build.root)?.env.filter(std::env::vars_os());
     if args.verbose && !removed.is_empty() {
         eprintln!("Not handed to tests: {}", removed.join(", "));
     }

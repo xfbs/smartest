@@ -124,6 +124,14 @@ impl Workspace {
         if path == manifest.strip_prefix(b"/").unwrap_or(&manifest) {
             return true;
         }
+        // The config file of smartest, which says what tests get.
+        let config = crate::config::FILES.iter().any(|file| {
+            let file = [self.root.as_bytes(), file.as_bytes()].join(&b'/');
+            path == file.strip_prefix(b"/").unwrap_or(&file)
+        });
+        if config {
+            return true;
+        }
         GLOBAL.iter().any(|name| {
             // Cargo looks for these in the workspace and in every directory above it.
             let dir = match path.strip_suffix(name.as_bytes()) {
@@ -396,9 +404,12 @@ mod tests {
             "rust-toolchain.toml",
             ".cargo/config.toml",
             ".cargo/config",
+            "smartest.toml",
+            ".config/smartest.toml",
         ] {
             assert_eq!(modified(&workspace, &[path]), everything(path));
         }
+        assert_eq!(modified(&workspace, &["inner/smartest.toml"]), packages(&["inner"]));
         // The same names further down are files of a package.
         assert_eq!(modified(&workspace, &["inner/Cargo.toml"]), packages(&["inner"]));
         assert_eq!(modified(&workspace, &["inner/Cargo.lock"]), packages(&["inner"]));

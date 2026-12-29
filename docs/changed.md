@@ -71,6 +71,16 @@ What smartest sets itself is always there: `CARGO_PKG_*`,
 The build is not filtered: cargo sees the whole environment. `--verbose`
 lists the variables that tests did not get.
 
+A config file adds to both lists. It is `smartest.toml` in the directory
+of the workspace, or `.config/smartest.toml`.
+
+    [env]
+    pass = ["SSH_AUTH_SOCK"]
+    hash = ["DATABASE_URL", "MYAPP_*"]
+
+A key that smartest does not know is an error. A change to the file
+reruns everything.
+
 ## The tree hash
 
 For a clean checkout it is the tree of `HEAD`. Otherwise it is the tree
@@ -156,9 +166,9 @@ working tree. The inputs are those of the baseline. A target is tested if:
 - Its `lock` input differs from what cargo resolves now. So a change to
   `Cargo.lock` reruns the targets of the packages whose dependencies it
   changes, and what depends on them. Other changes to it rerun nothing.
-- A changed file stands for everything: the workspace's `Cargo.toml`,
-  `rust-toolchain`, `rust-toolchain.toml` and `.cargo/config.toml`, also in
-  directories above the workspace.
+- A changed file stands for everything: the workspace's `Cargo.toml` and
+  `smartest.toml`, and `rust-toolchain`, `rust-toolchain.toml` and
+  `.cargo/config.toml`, also in directories above the workspace.
 
 A changed file that is no input of a target does not rerun it. This is
 what cargo does for the build: it only compiles again when one of these
