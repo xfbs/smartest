@@ -67,6 +67,8 @@ struct Workspace {
     /// By package id.
     packages: HashMap<String, Package>,
     target_dir: PathBuf,
+    /// The directory of the workspace.
+    root: PathBuf,
 }
 
 fn package_env(package: &Value) -> Vec<(String, OsString)> {
@@ -132,6 +134,7 @@ fn workspace(opts: &CargoOpts) -> Result<Workspace> {
     Ok(Workspace {
         packages,
         target_dir: metadata["target_directory"].as_str().unwrap_or_default().into(),
+        root: metadata["workspace_root"].as_str().unwrap_or_default().into(),
     })
 }
 
@@ -150,7 +153,7 @@ fn sysroot_libdir(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Compile all test binaries. Cargo's own progress output goes to the terminal.
-pub fn build(opts: &CargoOpts) -> Result<Vec<TestBinary>> {
+pub fn build(opts: &CargoOpts) -> Result<(Vec<TestBinary>, PathBuf)> {
     let workspace = workspace(opts)?;
     let mut cmd = cargo();
     cmd.args(["test", "--no-run", "--message-format=json-render-diagnostics"]);
@@ -251,7 +254,7 @@ pub fn build(opts: &CargoOpts) -> Result<Vec<TestBinary>> {
         });
     }
     binaries.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(binaries)
+    Ok((binaries, workspace.root))
 }
 
 /// A UUID that is the same for every test of this invocation.

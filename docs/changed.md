@@ -5,7 +5,10 @@ last passed.
 
     cargo smartest --force-all         test all packages
     cargo smartest explain <package>   say why a package is tested or skipped
-    cargo smartest cache clear-tests   forget what passed, for all projects
+    cargo smartest cache clear-tests   forget what passed in this project
+
+A project is a git repository with all its worktrees. `--all` clears it
+for every project.
 
 ## The idea
 

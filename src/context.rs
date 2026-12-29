@@ -80,6 +80,14 @@ pub fn toolchain(dir: &Path) -> Result<(String, String)> {
     parse_version(&String::from_utf8_lossy(&output.stdout))
 }
 
+/// What timing is kept by: the git directory of the repository that `dir`
+/// is in, which its worktrees share, or else `dir` itself.
+pub fn project(dir: &Path) -> String {
+    let gitroot = crate::tree::open(dir).and_then(|repo| crate::tree::gitroot(&repo));
+    let project = gitroot.or_else(|_| dir.canonicalize()).unwrap_or_else(|_| dir.to_path_buf());
+    project.to_string_lossy().into_owned()
+}
+
 /// The path of `manifest` in the repository it is checked out in.
 pub fn cargoroot(repo: &gix::Repository, manifest: &Path) -> Result<String> {
     let root = crate::tree::root(repo)?.canonicalize()?;
@@ -194,6 +202,15 @@ mod tests {
         assert!(context.toolchain.contains('('), "{}", context.toolchain);
         assert!(context.target.matches('-').count() >= 2, "{}", context.target);
         assert_eq!(context.env.len(), 40);
+    }
+
+    #[test]
+    fn project_is_the_git_directory_or_the_directory_itself() {
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let git = here.join(".git").canonicalize().unwrap();
+        assert_eq!(project(here), git.to_string_lossy());
+        assert_eq!(project(&here.join("src")), git.to_string_lossy());
+        assert_eq!(project(Path::new("/")), "/");
     }
 
     #[test]

@@ -13,6 +13,8 @@ const MEMORY_MARGIN: f64 = 1.2;
 pub const MIN_CPU: f64 = 0.1;
 
 pub struct Record<'a> {
+    /// The project the test belongs to, see `context::project`.
+    pub project: &'a str,
     pub binary: &'a str,
     pub test: &'a str,
     pub profile: &'a str,
@@ -104,7 +106,6 @@ impl Db {
                 concurrent INTEGER NOT NULL,
                 attempt INTEGER NOT NULL DEFAULT 1
             );
-            CREATE INDEX IF NOT EXISTS runs_by_test ON runs (profile, binary, test, id);
             -- A row says: all tests of the package passed on this tree. The
             -- time is for cleaning up only, nothing is selected by it.
             CREATE TABLE IF NOT EXISTS tested (
@@ -124,13 +125,23 @@ impl Db {
         if conn.prepare("SELECT attempt FROM runs LIMIT 0").is_err() {
             conn.execute_batch("ALTER TABLE runs ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1")?;
         }
+        // Runs from before they were kept by project have an empty one, and
+        // are not used for any.
+        if conn.prepare("SELECT project FROM runs LIMIT 0").is_err() {
+            conn.execute_batch("ALTER TABLE runs ADD COLUMN project TEXT NOT NULL DEFAULT ''")?;
+        }
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS runs_by_test;
+             CREATE INDEX IF NOT EXISTS runs_by_project
+                ON runs (project, profile, binary, test, id);",
+        )?;
         Ok(Db(conn))
     }
 
     pub fn record(&self, r: &Record) -> Result<()> {
         self.0.execute(
-            "INSERT INTO runs (binary, test, profile, passed, wall_us, cpu_us, max_rss_kb, concurrent, attempt)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO runs (binary, test, profile, passed, wall_us, cpu_us, max_rss_kb, concurrent, attempt, project)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 r.binary,
                 r.test,
@@ -140,20 +151,29 @@ impl Db {
                 r.cpu_us as i64,
                 r.max_rss_kb as i64,
                 r.concurrent as i64,
-                r.attempt as i64
+                r.attempt as i64,
+                r.project
             ],
         )?;
         Ok(())
     }
 
-    /// Forget how long tests take and what they use. Returns the number of runs forgotten.
-    pub fn clear_timing(&self) -> Result<usize> {
-        Ok(self.0.execute("DELETE FROM runs", [])?)
+    /// Forget how long the tests of `project` take and what they use, or
+    /// those of all projects. Returns the number of runs forgotten.
+    pub fn clear_timing(&self, project: Option<&str>) -> Result<usize> {
+        Ok(match project {
+            Some(project) => self.0.execute("DELETE FROM runs WHERE project = ?1", [project])?,
+            None => self.0.execute("DELETE FROM runs", [])?,
+        })
     }
 
-    /// Forget which packages passed on which tree. Returns the number of rows forgotten.
-    pub fn clear_tests(&self) -> Result<usize> {
-        Ok(self.0.execute("DELETE FROM tested", [])?)
+    /// Forget which packages passed on which tree in the repository with
+    /// this git directory, or in all of them. Returns the number of rows forgotten.
+    pub fn clear_tests(&self, gitroot: Option<&str>) -> Result<usize> {
+        Ok(match gitroot {
+            Some(gitroot) => self.0.execute("DELETE FROM tested WHERE gitroot = ?1", [gitroot])?,
+            None => self.0.execute("DELETE FROM tested", [])?,
+        })
     }
 
     /// Record that all tests of `package` passed on `tree`. Doing so again
@@ -205,15 +225,19 @@ impl Db {
     }
 
     /// Estimates for every test with at least one passing run, keyed by (binary, test).
-    pub fn estimates(&self, profile: &str) -> Result<HashMap<(String, String), Estimate>> {
+    pub fn estimates(
+        &self,
+        project: &str,
+        profile: &str,
+    ) -> Result<HashMap<(String, String), Estimate>> {
         let mut statement = self.0.prepare(
             "SELECT binary, test, wall_us, cpu_us, max_rss_kb FROM (
                 SELECT *, row_number() OVER (PARTITION BY binary, test ORDER BY id DESC) AS recency
-                FROM runs WHERE profile = ?1 AND passed = 1
-             ) WHERE recency <= ?2",
+                FROM runs WHERE project = ?1 AND profile = ?2 AND passed = 1
+             ) WHERE recency <= ?3",
         )?;
         let mut samples: HashMap<(String, String), Vec<(f64, f64, u64)>> = HashMap::new();
-        let rows = statement.query_map(params![profile, WINDOW as i64], |row| {
+        let rows = statement.query_map(params![project, profile, WINDOW as i64], |row| {
             Ok((
                 (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
                 (
@@ -332,12 +356,11 @@ mod tests {
         assert!(time > 1);
     }
 
-    #[test]
-    fn clearing_tests_leaves_the_timing_alone_and_the_other_way_around() {
-        let db = Db::in_memory().unwrap();
-        let record = Record {
+    fn run<'a>(project: &'a str, test: &'a str) -> Record<'a> {
+        Record {
+            project,
             binary: "core",
-            test: "works",
+            test,
             profile: "dev",
             passed: true,
             wall_us: 1000,
@@ -345,19 +368,62 @@ mod tests {
             max_rss_kb: 2048,
             concurrent: 1,
             attempt: 1,
-        };
-        db.record(&record).unwrap();
-        db.record_tested(&context(), TREE_A, "core").unwrap();
-        db.record_tested(&context(), TREE_B, "core").unwrap();
+        }
+    }
 
-        assert_eq!(db.clear_tests().unwrap(), 2);
+    #[test]
+    fn timing_is_kept_by_project() {
+        let db = Db::in_memory().unwrap();
+        db.record(&run("/a/.git", "works")).unwrap();
+        db.record(&run("/a/.git", "also")).unwrap();
+        db.record(&run("/b/.git", "works")).unwrap();
+        assert_eq!(db.estimates("/a/.git", "dev").unwrap().len(), 2);
+        assert_eq!(db.estimates("/b/.git", "dev").unwrap().len(), 1);
+        assert!(db.estimates("/c/.git", "dev").unwrap().is_empty());
+        assert!(db.estimates("/a/.git", "release").unwrap().is_empty());
+    }
+
+    #[test]
+    fn clearing_acts_on_one_project_or_on_all() {
+        let db = Db::in_memory().unwrap();
+        let other = Context { gitroot: "/home/me/other/.git".into(), ..context() };
+        for _ in 0..2 {
+            db.record(&run(&context().gitroot, "works")).unwrap();
+            db.record(&run(&other.gitroot, "works")).unwrap();
+            db.record_tested(&context(), TREE_A, "core").unwrap();
+            db.record_tested(&context(), TREE_B, "core").unwrap();
+            db.record_tested(&other, TREE_A, "core").unwrap();
+        }
+
+        // Tests and timing are cleared apart from each other.
+        assert_eq!(db.clear_tests(Some(&context().gitroot)).unwrap(), 2);
         assert!(db.tested(&context()).unwrap().is_empty());
-        assert_eq!(db.estimates("dev").unwrap().len(), 1);
+        assert_eq!(db.tested(&other).unwrap().len(), 1);
+        assert_eq!(db.estimates(&context().gitroot, "dev").unwrap().len(), 1);
 
-        db.record_tested(&context(), TREE_A, "core").unwrap();
-        assert_eq!(db.clear_timing().unwrap(), 1);
-        assert!(db.estimates("dev").unwrap().is_empty());
-        assert_eq!(db.tested(&context()).unwrap().len(), 1);
+        assert_eq!(db.clear_timing(Some(&context().gitroot)).unwrap(), 2);
+        assert!(db.estimates(&context().gitroot, "dev").unwrap().is_empty());
+        assert_eq!(db.estimates(&other.gitroot, "dev").unwrap().len(), 1);
+        assert_eq!(db.tested(&other).unwrap().len(), 1);
+
+        assert_eq!(db.clear_tests(None).unwrap(), 1);
+        assert_eq!(db.clear_timing(None).unwrap(), 2);
+        assert!(db.tested(&other).unwrap().is_empty());
+        assert!(db.estimates(&other.gitroot, "dev").unwrap().is_empty());
+    }
+
+    #[test]
+    fn runs_from_before_projects_are_kept_but_not_used() {
+        let db = Db::in_memory().unwrap();
+        db.0.execute(
+            "INSERT INTO runs (binary, test, profile, passed, wall_us, cpu_us, max_rss_kb, concurrent)
+             VALUES ('core', 'works', 'dev', 1, 1000, 500, 2048, 1)",
+            [],
+        )
+        .unwrap();
+        assert!(db.estimates("/a/.git", "dev").unwrap().is_empty());
+        assert_eq!(db.clear_timing(Some("/a/.git")).unwrap(), 0);
+        assert_eq!(db.clear_timing(None).unwrap(), 1);
     }
 
     #[test]

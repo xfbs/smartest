@@ -95,10 +95,19 @@ enum Command {
 
 #[derive(clap::Subcommand)]
 enum CacheAction {
-    /// Forget how long tests take and how much CPU and memory they use
-    ClearTiming,
-    /// Forget which packages passed on which state, so that all are tested again
-    ClearTests,
+    /// Forget how long the tests of this project take and how much CPU and
+    /// memory they use
+    ClearTiming(ClearArgs),
+    /// Forget which packages of this project passed on which state, so that
+    /// all are tested again
+    ClearTests(ClearArgs),
+}
+
+#[derive(clap::Args)]
+struct ClearArgs {
+    /// Forget it for all projects, not only the one in the current directory
+    #[arg(long)]
+    all: bool,
 }
 
 #[derive(clap::Args)]
@@ -262,10 +271,20 @@ fn explain(args: &ExplainArgs) -> Result<u8> {
 
 fn cache(action: &CacheAction) -> Result<u8> {
     let db = Db::open()?;
-    match action {
-        CacheAction::ClearTiming => println!("Forgot {} test runs", db.clear_timing()?),
-        CacheAction::ClearTests => println!("Forgot {} tested states", db.clear_tests()?),
-    }
+    // A project is a git repository with all its worktrees, or a
+    // directory where there is no repository.
+    let here = std::env::current_dir()?;
+    let project = context::project(&here);
+    let (count, what, all) = match action {
+        CacheAction::ClearTiming(args) => {
+            (db.clear_timing((!args.all).then_some(&project))?, "test runs", args.all)
+        }
+        CacheAction::ClearTests(args) => {
+            (db.clear_tests((!args.all).then_some(&project))?, "tested states", args.all)
+        }
+    };
+    let whose = if all { "all projects".to_string() } else { project };
+    println!("Forgot {count} {what} of {whose}");
     Ok(0)
 }
 
@@ -384,7 +403,8 @@ fn run(args: &RunArgs) -> Result<u8> {
         packages: &packages,
         release: args.release,
     };
-    let binaries = discover::build(&opts)?;
+    let (binaries, workspace_root) = discover::build(&opts)?;
+    let project = context::project(&workspace_root);
     let mut tests = discover::list(&binaries);
     let label = |test: &TestCase| format!("{} {}", binaries[test.binary].id, test.name);
     if !args.filters.is_empty() {
@@ -409,7 +429,7 @@ fn run(args: &RunArgs) -> Result<u8> {
         bail!("no tests to run{skipped_note}");
     }
 
-    let history = if args.naive { Default::default() } else { db.estimates(profile)? };
+    let history = if args.naive { Default::default() } else { db.estimates(&project, profile)? };
     let known: Vec<Option<Estimate>> = tests
         .iter()
         .map(|test| history.get(&(binaries[test.binary].id.clone(), test.name.clone())).copied())
@@ -683,6 +703,7 @@ fn run(args: &RunArgs) -> Result<u8> {
             }
             total_cpu += outcome.cpu;
             db.record(&Record {
+                project: &project,
                 binary: &binaries[tests[index].binary].id,
                 test: &tests[index].name,
                 profile,
