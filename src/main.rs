@@ -1,3 +1,4 @@
+mod context;
 mod db;
 mod discover;
 mod sched;

@@ -1,8 +1,8 @@
 //! History of test executions, and the per-test estimates derived from it.
 
-use anyhow::{Context, Result};
+use anyhow::{Context as _, Result};
 use rusqlite::{Connection, params};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 /// How many of the most recent passing runs an estimate is based on.
@@ -37,6 +37,21 @@ pub struct Estimate {
     pub mem_kb: u64,
 }
 
+/// What a test result holds for, besides the files: a tree that passed
+/// counts only where all of this is the same.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Context {
+    /// The git directory that all worktrees of the repository share.
+    pub gitroot: String,
+    pub profile: String,
+    /// Version and commit of the compiler.
+    pub toolchain: String,
+    /// The target triple the tests are built for.
+    pub target: String,
+    /// Hash of the environment variables that tests may depend on.
+    pub env: String,
+}
+
 pub struct Db(Connection);
 
 pub fn default_path() -> PathBuf {
@@ -57,6 +72,16 @@ impl Db {
         }
         let conn =
             Connection::open(&path).with_context(|| format!("opening {}", path.display()))?;
+        Self::set_up(conn)
+    }
+
+    /// A database that is gone when it is dropped.
+    #[cfg(test)]
+    pub fn in_memory() -> Result<Self> {
+        Self::set_up(Connection::open_in_memory()?)
+    }
+
+    fn set_up(conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         // One row is written per test; don't sync the disk for each of them.
         conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -75,7 +100,20 @@ impl Db {
                 concurrent INTEGER NOT NULL,
                 attempt INTEGER NOT NULL DEFAULT 1
             );
-            CREATE INDEX IF NOT EXISTS runs_by_test ON runs (profile, binary, test, id);",
+            CREATE INDEX IF NOT EXISTS runs_by_test ON runs (profile, binary, test, id);
+            -- A row says: all tests of the package passed on this tree. The
+            -- time is for cleaning up only, nothing is selected by it.
+            CREATE TABLE IF NOT EXISTS tested (
+                gitroot TEXT NOT NULL,
+                profile TEXT NOT NULL,
+                toolchain TEXT NOT NULL,
+                target TEXT NOT NULL,
+                env TEXT NOT NULL,
+                tree TEXT NOT NULL,
+                package TEXT NOT NULL,
+                tested_at INTEGER NOT NULL DEFAULT (unixepoch()),
+                PRIMARY KEY (gitroot, profile, toolchain, target, env, tree, package)
+            ) WITHOUT ROWID;",
         )?;
         // Databases from before retries don't have this column.
         if conn.prepare("SELECT attempt FROM runs LIMIT 0").is_err() {
@@ -101,6 +139,53 @@ impl Db {
             ],
         )?;
         Ok(())
+    }
+
+    /// Record that all tests of `package` passed on `tree`. Doing so again
+    /// only renews the time.
+    #[allow(dead_code)] // Not wired into the runner yet.
+    pub fn record_tested(&self, context: &Context, tree: &str, package: &str) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO tested (gitroot, profile, toolchain, target, env, tree, package)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT DO UPDATE SET tested_at = unixepoch()",
+            params![
+                context.gitroot,
+                context.profile,
+                context.toolchain,
+                context.target,
+                context.env,
+                tree,
+                package
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Every tree with tests that passed in this context, and the packages
+    /// that passed on it.
+    #[allow(dead_code)] // Not wired into the runner yet.
+    pub fn tested(&self, context: &Context) -> Result<HashMap<String, HashSet<String>>> {
+        let mut statement = self.0.prepare(
+            "SELECT tree, package FROM tested
+             WHERE gitroot = ?1 AND profile = ?2 AND toolchain = ?3 AND target = ?4 AND env = ?5",
+        )?;
+        let rows = statement.query_map(
+            params![
+                context.gitroot,
+                context.profile,
+                context.toolchain,
+                context.target,
+                context.env
+            ],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?;
+        let mut trees: HashMap<String, HashSet<String>> = HashMap::new();
+        for row in rows {
+            let (tree, package) = row?;
+            trees.entry(tree).or_default().insert(package);
+        }
+        Ok(trees)
     }
 
     /// Estimates for every test with at least one passing run, keyed by (binary, test).
@@ -150,4 +235,96 @@ impl Db {
 pub fn median(mut values: Vec<f64>) -> f64 {
     values.sort_by(f64::total_cmp);
     values[values.len() / 2]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TREE_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const TREE_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn context() -> Context {
+        Context {
+            gitroot: "/home/me/project/.git".into(),
+            profile: "debug".into(),
+            toolchain: "1.90.0 (abcdef)".into(),
+            target: "x86_64-unknown-linux-gnu".into(),
+            env: "e3b0".into(),
+        }
+    }
+
+    fn packages(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn nothing_is_tested_at_first() {
+        let db = Db::in_memory().unwrap();
+        assert!(db.tested(&context()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn tested_packages_come_back_by_tree() {
+        let db = Db::in_memory().unwrap();
+        db.record_tested(&context(), TREE_A, "core").unwrap();
+        db.record_tested(&context(), TREE_A, "app").unwrap();
+        db.record_tested(&context(), TREE_B, "core").unwrap();
+        let tested = db.tested(&context()).unwrap();
+        assert_eq!(tested.len(), 2);
+        assert_eq!(tested[TREE_A], packages(&["core", "app"]));
+        assert_eq!(tested[TREE_B], packages(&["core"]));
+    }
+
+    #[test]
+    fn every_part_of_the_context_has_to_match() {
+        let db = Db::in_memory().unwrap();
+        db.record_tested(&context(), TREE_A, "core").unwrap();
+        let others = [
+            Context { gitroot: "/home/me/other/.git".into(), ..context() },
+            Context { profile: "release".into(), ..context() },
+            Context { toolchain: "1.91.0 (012345)".into(), ..context() },
+            Context { target: "aarch64-unknown-linux-gnu".into(), ..context() },
+            Context { env: "ffff".into(), ..context() },
+        ];
+        for other in &others {
+            assert!(db.tested(other).unwrap().is_empty(), "{other:?}");
+        }
+        // Results in another context don't get in the way of this one either.
+        for other in &others {
+            db.record_tested(other, TREE_B, "app").unwrap();
+        }
+        let tested = db.tested(&context()).unwrap();
+        assert_eq!(tested.len(), 1);
+        assert_eq!(tested[TREE_A], packages(&["core"]));
+    }
+
+    #[test]
+    fn recording_twice_keeps_one_row_and_renews_the_time() {
+        let db = Db::in_memory().unwrap();
+        db.record_tested(&context(), TREE_A, "core").unwrap();
+        db.0.execute("UPDATE tested SET tested_at = 1", []).unwrap();
+        db.record_tested(&context(), TREE_A, "core").unwrap();
+        let (count, time): (i64, i64) =
+            db.0.query_row("SELECT count(*), max(tested_at) FROM tested", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(time > 1);
+    }
+
+    #[test]
+    fn the_time_does_not_identify_a_row() {
+        let db = Db::in_memory().unwrap();
+        let key: String =
+            db.0.query_row(
+                "SELECT group_concat(name) FROM pragma_table_info('tested') WHERE pk > 0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!key.contains("tested_at"), "{key}");
+        assert_eq!(key.split(',').count(), 7);
+    }
 }

@@ -1,0 +1,187 @@
+//! What a test result depends on besides the files in the repository: the
+//! compiler, the target and some of the environment.
+
+// Not wired into the runner yet.
+#![allow(dead_code)]
+
+use crate::db::Context;
+use anyhow::{Context as _, Result, bail};
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::process::Command;
+
+/// Variables that change what is built or how. A name may contain `*`,
+/// which stands for any number of characters.
+pub const DEFAULT_ENV: [&str; 5] = [
+    "RUSTFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "RUSTUP_TOOLCHAIN",
+    "CARGO_BUILD_TARGET",
+    "CARGO_PROFILE_*",
+];
+
+/// Whether `name` matches `pattern`, in which `*` stands for any number of characters.
+fn matches(pattern: &str, name: &str) -> bool {
+    let Some((prefix, rest)) = pattern.split_once('*') else {
+        return pattern == name;
+    };
+    let Some(name) = name.strip_prefix(prefix) else {
+        return false;
+    };
+    (0..=name.len()).filter(|at| name.is_char_boundary(*at)).any(|at| matches(rest, &name[at..]))
+}
+
+/// A hash over the variables in `env` whose name matches one of `patterns`,
+/// with their values. A variable that is not set differs from an empty one.
+pub fn env_hash<'a>(
+    patterns: impl IntoIterator<Item = &'a str> + Clone,
+    env: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Result<String> {
+    let mut selected: Vec<(OsString, OsString)> = env
+        .into_iter()
+        .filter(|(name, _)| {
+            name.to_str().is_some_and(|name| {
+                patterns.clone().into_iter().any(|pattern| matches(pattern, name))
+            })
+        })
+        .collect();
+    selected.sort();
+    selected.dedup_by(|a, b| a.0 == b.0);
+    let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+    for (name, value) in selected {
+        // A name has no `=` in it and a value no zero byte, so no two
+        // environments give the same bytes.
+        hasher.update(name.as_bytes());
+        hasher.update(b"=");
+        hasher.update(value.as_bytes());
+        hasher.update(b"\0");
+    }
+    Ok(hasher.try_finalize()?.to_string())
+}
+
+/// The toolchain and the host triple from the output of `rustc -vV`.
+fn parse_version(output: &str) -> Result<(String, String)> {
+    let field = |name: &str| {
+        output
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(": "))
+            .with_context(|| format!("no {name} in the output of rustc -vV"))
+    };
+    Ok((format!("{} ({})", field("release")?, field("commit-hash")?), field("host")?.to_string()))
+}
+
+/// The compiler that cargo uses in `dir`, as (toolchain, host triple).
+pub fn toolchain(dir: &Path) -> Result<(String, String)> {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    // Run it where cargo would, so that a toolchain file applies.
+    let output =
+        Command::new(&rustc).arg("-vV").current_dir(dir).output().context("running rustc")?;
+    if !output.status.success() {
+        bail!("rustc -vV failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    parse_version(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// The context of a run in the workspace at `dir`, with the environment of this process.
+pub fn current(dir: &Path, profile: &str, env_patterns: &[&str]) -> Result<Context> {
+    let repo = crate::tree::open(dir)?;
+    let (toolchain, target) = toolchain(dir)?;
+    Ok(Context {
+        gitroot: crate::tree::gitroot(&repo)?.to_string_lossy().into_owned(),
+        profile: profile.to_string(),
+        toolchain,
+        target,
+        env: env_hash(env_patterns.iter().copied(), std::env::vars_os())?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(vars: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        vars.iter().map(|(name, value)| (name.into(), value.into())).collect()
+    }
+
+    fn hash(vars: &[(&str, &str)]) -> String {
+        env_hash(DEFAULT_ENV, env(vars)).unwrap()
+    }
+
+    #[test]
+    fn patterns() {
+        assert!(matches("RUSTFLAGS", "RUSTFLAGS"));
+        assert!(!matches("RUSTFLAGS", "RUSTFLAGS2"));
+        assert!(!matches("RUSTFLAGS", "MY_RUSTFLAGS"));
+        assert!(matches("CARGO_PROFILE_*", "CARGO_PROFILE_DEV_OPT_LEVEL"));
+        assert!(matches("CARGO_PROFILE_*", "CARGO_PROFILE_"));
+        assert!(!matches("CARGO_PROFILE_*", "CARGO_PROFILE"));
+        assert!(matches("*_URL", "DATABASE_URL"));
+        assert!(!matches("*_URL", "DATABASE_URLS"));
+        assert!(matches("APP_*_KEY", "APP_API_KEY"));
+        assert!(matches("APP_*_*_KEY", "APP_A_B_KEY"));
+        assert!(!matches("APP_*_KEY", "APP_KEY"));
+        assert!(matches("*", "ANYTHING"));
+        assert!(matches("NÄME_*", "NÄME_ß"));
+    }
+
+    #[test]
+    fn variables_that_are_not_listed_change_nothing() {
+        let plain = hash(&[]);
+        assert_eq!(hash(&[("HOME", "/home/me"), ("PATH", "/usr/bin")]), plain);
+        assert_eq!(hash(&[("MY_RUSTFLAGS", "-g")]), plain);
+    }
+
+    #[test]
+    fn listed_variables_change_the_hash() {
+        let plain = hash(&[]);
+        let flags = hash(&[("RUSTFLAGS", "-C target-cpu=native")]);
+        assert_ne!(flags, plain);
+        assert_ne!(hash(&[("RUSTFLAGS", "-g")]), flags);
+        assert_ne!(hash(&[("CARGO_PROFILE_DEV_OPT_LEVEL", "1")]), plain);
+    }
+
+    #[test]
+    fn empty_differs_from_unset() {
+        assert_ne!(hash(&[("RUSTFLAGS", "")]), hash(&[]));
+    }
+
+    #[test]
+    fn order_does_not_matter() {
+        let one = hash(&[("RUSTFLAGS", "-g"), ("CARGO_BUILD_TARGET", "wasm32-wasip1")]);
+        let other = hash(&[("CARGO_BUILD_TARGET", "wasm32-wasip1"), ("RUSTFLAGS", "-g")]);
+        assert_eq!(one, other);
+    }
+
+    #[test]
+    fn own_patterns() {
+        let vars = env(&[("DATABASE_URL", "postgres://localhost"), ("RUSTFLAGS", "-g")]);
+        let with = env_hash(["DATABASE_URL"], vars.clone()).unwrap();
+        let without = env_hash(["DATABASE_URL"], env(&[("RUSTFLAGS", "-g")])).unwrap();
+        assert_ne!(with, without);
+        // Only what is listed counts: the defaults are not added.
+        assert_eq!(without, env_hash(["DATABASE_URL"], env(&[])).unwrap());
+    }
+
+    #[test]
+    fn version_output() {
+        let output = "rustc 1.90.0 (1159e78c4 2025-09-14)\nbinary: rustc\n\
+            commit-hash: 1159e78c4747b02ef996e55082b704c09b970588\ncommit-date: 2025-09-14\n\
+            host: x86_64-unknown-linux-gnu\nrelease: 1.90.0\nLLVM version: 20.1.8\n";
+        let (toolchain, host) = parse_version(output).unwrap();
+        assert_eq!(toolchain, "1.90.0 (1159e78c4747b02ef996e55082b704c09b970588)");
+        assert_eq!(host, "x86_64-unknown-linux-gnu");
+        assert!(parse_version("rustc 1.90.0\n").is_err());
+    }
+
+    #[test]
+    fn context_of_this_repository() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let context = current(dir, "debug", &DEFAULT_ENV).unwrap();
+        assert!(context.gitroot.ends_with(".git"), "{}", context.gitroot);
+        assert_eq!(context.profile, "debug");
+        assert!(context.toolchain.contains('('), "{}", context.toolchain);
+        assert!(context.target.matches('-').count() >= 2, "{}", context.target);
+        assert_eq!(context.env.len(), 40);
+    }
+}

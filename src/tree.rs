@@ -18,7 +18,7 @@ use gix::{ObjectId, Repository};
 use std::collections::BTreeMap;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// What differs from a tree, as a tree of its own.
 #[derive(Debug, PartialEq, Eq)]
@@ -65,6 +65,12 @@ impl Dirty {
 /// The repository that `dir` is in.
 pub fn open(dir: &Path) -> Result<Repository> {
     Ok(gix::discover(dir)?)
+}
+
+/// The git directory of the repository. All of its worktrees share it, so
+/// it names the project wherever it is checked out.
+pub fn gitroot(repo: &Repository) -> Result<PathBuf> {
+    Ok(repo.common_dir().canonicalize()?)
 }
 
 /// The root of the working tree.
@@ -191,7 +197,6 @@ pub fn worktree_tree(repo: &Repository) -> Result<ObjectId> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use std::process::Command;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -460,6 +465,18 @@ mod tests {
         let found = open(&repo.0.join("src/nested")).unwrap();
         let top = root(&found).unwrap();
         assert_eq!(top.canonicalize().unwrap(), repo.0.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn worktrees_share_the_gitroot() {
+        let repo = Repo::with_files();
+        let other = repo.0.with_extension("worktree");
+        repo.git(&["worktree", "add", "--quiet", other.to_str().unwrap()]);
+        let main = gitroot(&open(&repo.0).unwrap()).unwrap();
+        let linked = gitroot(&open(&other.join("src")).unwrap()).unwrap();
+        std::fs::remove_dir_all(&other).unwrap();
+        assert_eq!(main, linked);
+        assert_eq!(main, repo.0.join(".git").canonicalize().unwrap());
     }
 
     #[test]
