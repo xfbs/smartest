@@ -49,12 +49,9 @@ impl Tracer {
     /// Make `cmd` record what it uses in the file `trace`.
     pub fn apply(&self, cmd: &mut Command, trace: &Path) {
         let mut preload = self.library.clone().into_os_string();
-        // Its own value, or the one it inherits.
+        // The command does not inherit the environment, so this is all.
         let own = cmd.get_envs().find(|(name, _)| *name == "LD_PRELOAD");
-        let existing = match own {
-            Some((_, value)) => value.map(|value| value.to_os_string()),
-            None => std::env::var_os("LD_PRELOAD"),
-        };
+        let existing = own.and_then(|(_, value)| value).map(|value| value.to_os_string());
         if let Some(existing) = existing.filter(|existing| !existing.is_empty()) {
             preload.push(":");
             preload.push(existing);
@@ -209,7 +206,10 @@ mod tests {
         let trace = dir.join(".trace");
         let _ = std::fs::remove_file(&trace);
         let mut cmd = Command::new(program);
-        cmd.args(args).current_dir(&dir);
+        cmd.args(args)
+            .current_dir(&dir)
+            .env_clear()
+            .envs(std::env::var_os("PATH").map(|path| ("PATH", path)));
         tracer.apply(&mut cmd, &trace);
         assert!(cmd.output().unwrap().status.success());
         let roots = Roots { workspace: dir.clone(), repo: dir };

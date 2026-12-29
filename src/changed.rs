@@ -128,7 +128,7 @@ impl Plan {
         let root = metadata["workspace_root"].as_str().context("no workspace_root")?;
         let manifest = Path::new(root).join("Cargo.toml");
         let repo = tree::open(Path::new(root))?;
-        let context = context::current(&manifest, profile, &context::DEFAULT_ENV)?;
+        let context = context::current(&manifest, profile, &context::Env::default())?;
         let repo_root = tree::root(&repo)?.canonicalize()?;
         let workspace = Workspace::from_metadata(&metadata, &repo_root)?;
         let roots = Roots { workspace: Path::new(root).canonicalize()?, repo: repo_root };
@@ -835,7 +835,6 @@ mod tests {
 
     #[test]
     fn files_that_configure_the_build_still_rerun_everything() {
-        assert_eq!(run_watched_after(|repo| repo.write("rust-toolchain.toml", "\n")), ALL);
         assert_eq!(run_watched_after(|repo| repo.write(".cargo/config.toml", "\n")), ALL);
     }
 

@@ -348,10 +348,16 @@ pub fn run_id() -> &'static str {
     ID.get_or_init(|| uuid::Uuid::now_v7().to_string())
 }
 
-/// A command that runs `binary` the way cargo would: from the package directory.
-pub fn command(binary: &TestBinary) -> Command {
+/// Environment variables with their values.
+pub type Vars = [(OsString, OsString)];
+
+/// A command that runs `binary` the way cargo would: from the package
+/// directory. Of the environment of this process, it only gets `env`.
+pub fn command(binary: &TestBinary, env: &Vars) -> Command {
     let mut cmd = Command::new(&binary.path);
     cmd.current_dir(&binary.manifest_dir)
+        .env_clear()
+        .envs(env.iter().map(|(name, value)| (name, value)))
         .env("SMARTEST_RUN_ID", run_id())
         .env("NEXTEST_RUN_ID", run_id())
         .envs(binary.env.iter().map(|(name, value)| (name, value)))
@@ -359,8 +365,8 @@ pub fn command(binary: &TestBinary) -> Command {
     cmd
 }
 
-fn list_one(binary: &TestBinary, ignored: bool) -> Result<Vec<String>> {
-    let mut cmd = command(binary);
+fn list_one(binary: &TestBinary, env: &Vars, ignored: bool) -> Result<Vec<String>> {
+    let mut cmd = command(binary, env);
     cmd.args(["--list", "--format", "terse"]);
     if ignored {
         cmd.arg("--ignored");
@@ -377,11 +383,11 @@ fn list_one(binary: &TestBinary, ignored: bool) -> Result<Vec<String>> {
 }
 
 /// List the tests in every binary, `#[ignore]`d ones included.
-pub fn list(binaries: &[TestBinary]) -> Vec<TestCase> {
+pub fn list(binaries: &[TestBinary], env: &Vars) -> Vec<TestCase> {
     let mut tests = Vec::new();
     for (index, binary) in binaries.iter().enumerate() {
-        let listed = list_one(binary, false).and_then(|all| {
-            let ignored: HashSet<String> = list_one(binary, true)?.into_iter().collect();
+        let listed = list_one(binary, env, false).and_then(|all| {
+            let ignored: HashSet<String> = list_one(binary, env, true)?.into_iter().collect();
             Ok(all.into_iter().map(|name| (ignored.contains(&name), name)).collect::<Vec<_>>())
         });
         match listed {

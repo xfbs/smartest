@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail};
 use changed::Plan;
 use clap::Parser;
 use db::{Db, Estimate, Record};
-use discover::{CargoOpts, TestBinary, TestCase};
+use discover::{CargoOpts, TestBinary, TestCase, Vars};
 use inputs::Inputs;
 use sched::{Budget, Used};
 use std::collections::{BTreeMap, BTreeSet};
@@ -314,10 +314,11 @@ fn start(
     binary: &TestBinary,
     test: &TestCase,
     log: &Path,
+    env: &Vars,
     tracer: Option<&Tracer>,
 ) -> Result<libc::pid_t> {
     let out = File::create(log)?;
-    let mut cmd = discover::command(binary);
+    let mut cmd = discover::command(binary, env);
     if let Some(tracer) = tracer {
         // Retries add to the same file: what any attempt used counts.
         tracer.apply(&mut cmd, &log.with_extension("trace"));
@@ -428,7 +429,13 @@ fn run(args: &RunArgs) -> Result<u8> {
     let build = discover::build(&opts)?;
     let binaries = &build.binaries;
     let project = context::project(&build.root);
-    let mut tests = discover::list(binaries);
+    // Tests only get the variables that are known not to matter, or to
+    // matter in a way that is kept track of.
+    let (env, removed) = context::Env::default().filter(std::env::vars_os());
+    if args.verbose && !removed.is_empty() {
+        eprintln!("Not handed to tests: {}", removed.join(", "));
+    }
+    let mut tests = discover::list(binaries, &env);
     if let Some(plan) = plan.as_ref().filter(|_| skipping) {
         tests.retain(|test| plan.run.contains_key(&binaries[test.binary].id));
     }
@@ -643,8 +650,8 @@ fn run(args: &RunArgs) -> Result<u8> {
                 let log = log_dir.join(format!("{index}.log"));
                 let since = Instant::now();
                 attempts[index] += 1;
-                let pid =
-                    start(&binaries[tests[index].binary], &tests[index], &log, tracer.as_ref())?;
+                let test_binary = &binaries[tests[index].binary];
+                let pid = start(test_binary, &tests[index], &log, &env, tracer.as_ref())?;
                 let reap = Arc::new(Mutex::new(Reap::default()));
                 running.push(Running {
                     test: index,

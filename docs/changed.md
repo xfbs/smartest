@@ -35,9 +35,8 @@ One row per target that passed:
 - `profile`: `dev` or `release`.
 - `toolchain`: version and commit of rustc.
 - `target`: the target triple.
-- `env`: a hash of the environment variables that may change the result.
-  For now `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `RUSTUP_TOOLCHAIN`,
-  `CARGO_BUILD_TARGET` and `CARGO_PROFILE_*`.
+- `env`: a hash of the environment variables that may change the result,
+  see below.
 - `tree`: the tree hash of the working tree.
 
 A row only counts for a run where everything but `tree` is the same. The
@@ -47,6 +46,30 @@ goes the list of the target's inputs, see below.
 Every run writes rows, also one that skips nothing. A run writes none for
 the targets it tested if it had a test filter, used `--ignored`, or was
 interrupted, and none at all if files changed while it ran.
+
+## The environment of tests
+
+A variable that changes what a test does, and that nobody keeps track of,
+would make a remembered result wrong. So tests only get the variables on
+two lists. All others are removed. Names can contain `*`.
+
+- `hash`: handed to tests and part of `env`. A result only counts for
+  runs where these have the same values. `RUSTFLAGS`,
+  `CARGO_ENCODED_RUSTFLAGS`, `RUSTUP_TOOLCHAIN`, `CARGO_BUILD_TARGET` and
+  `CARGO_PROFILE_*`.
+- `pass`: handed to tests and taken not to change a result. `PATH`,
+  `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `TMP`, `TEMP`, `TERM`,
+  `COLORTERM`, `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE`, `FORCE_COLOR`,
+  `LANG`, `LANGUAGE`, `LC_*`, `TZ`, `XDG_*`, `DISPLAY`, `WAYLAND_DISPLAY`,
+  `LD_LIBRARY_PATH`, `LD_PRELOAD`, `CARGO`, `CARGO_HOME`,
+  `CARGO_TARGET_DIR`, `RUSTUP_HOME`, `RUSTC`, `RUSTC_WRAPPER`, `RUSTDOC`,
+  `RUST_BACKTRACE`, `RUST_LIB_BACKTRACE`, `RUST_MIN_STACK`, `RUST_TEST_*`,
+  `SMARTEST_*` and `NEXTEST_*`.
+
+What smartest sets itself is always there: `CARGO_PKG_*`,
+`CARGO_MANIFEST_*`, `CARGO_BIN_EXE_*`, the run id and the library path.
+The build is not filtered: cargo sees the whole environment. `--verbose`
+lists the variables that tests did not get.
 
 ## The tree hash
 

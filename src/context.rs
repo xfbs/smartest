@@ -8,15 +8,103 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Command;
 
-/// Variables that change what is built or how. A name may contain `*`,
-/// which stands for any number of characters.
-pub const DEFAULT_ENV: [&str; 5] = [
+/// Variables that change what is built or how. Tests get them, and a
+/// result only counts for runs where they have the same values. A name
+/// may contain `*`, which stands for any number of characters.
+pub const DEFAULT_HASH: [&str; 5] = [
     "RUSTFLAGS",
     "CARGO_ENCODED_RUSTFLAGS",
     "RUSTUP_TOOLCHAIN",
     "CARGO_BUILD_TARGET",
     "CARGO_PROFILE_*",
 ];
+
+/// Variables that tests get, and that are taken not to change a result:
+/// where things are, who runs them, and how output looks.
+pub const DEFAULT_PASS: [&str; 36] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "TERM",
+    "COLORTERM",
+    "NO_COLOR",
+    "CLICOLOR",
+    "CLICOLOR_FORCE",
+    "FORCE_COLOR",
+    "LANG",
+    "LANGUAGE",
+    "LC_*",
+    "TZ",
+    "XDG_*",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "LD_LIBRARY_PATH",
+    "LD_PRELOAD",
+    "CARGO",
+    "CARGO_HOME",
+    "CARGO_TARGET_DIR",
+    "RUSTUP_HOME",
+    "RUSTC",
+    "RUSTC_WRAPPER",
+    "RUSTDOC",
+    "RUST_BACKTRACE",
+    "RUST_LIB_BACKTRACE",
+    "RUST_MIN_STACK",
+    "RUST_TEST_*",
+    "SMARTEST_*",
+    "NEXTEST_*",
+];
+
+/// Which variables of the environment tests get. All others are removed,
+/// so that a variable nobody thought of cannot change a result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Env {
+    /// Handed to tests, and not part of the context of a result.
+    pub pass: Vec<String>,
+    /// Handed to tests, and part of the context of a result.
+    pub hash: Vec<String>,
+}
+
+impl Default for Env {
+    fn default() -> Self {
+        Env {
+            pass: DEFAULT_PASS.iter().map(|name| name.to_string()).collect(),
+            hash: DEFAULT_HASH.iter().map(|name| name.to_string()).collect(),
+        }
+    }
+}
+
+impl Env {
+    /// A hash over the variables in `env` that are part of the context.
+    pub fn hash(&self, env: impl IntoIterator<Item = (OsString, OsString)>) -> Result<String> {
+        env_hash(self.hash.iter().map(String::as_str), env)
+    }
+
+    /// The variables in `env` that tests get, and the names of the others.
+    pub fn filter(
+        &self,
+        env: impl IntoIterator<Item = (OsString, OsString)>,
+    ) -> (Vec<(OsString, OsString)>, Vec<String>) {
+        let (mut kept, mut removed) = (Vec::new(), Vec::new());
+        for (name, value) in env {
+            let listed = name.to_str().is_some_and(|name| {
+                self.pass.iter().chain(&self.hash).any(|pattern| matches(pattern, name))
+            });
+            if listed {
+                kept.push((name, value));
+            } else {
+                removed.push(name.to_string_lossy().into_owned());
+            }
+        }
+        removed.sort();
+        (kept, removed)
+    }
+}
 
 /// Whether `name` matches `pattern`, in which `*` stands for any number of characters.
 fn matches(pattern: &str, name: &str) -> bool {
@@ -100,7 +188,7 @@ pub fn cargoroot(repo: &gix::Repository, manifest: &Path) -> Result<String> {
 
 /// The context of a run in the cargo workspace with the root manifest
 /// `manifest`, with the environment of this process.
-pub fn current(manifest: &Path, profile: &str, env_patterns: &[&str]) -> Result<Context> {
+pub fn current(manifest: &Path, profile: &str, env: &Env) -> Result<Context> {
     let dir = manifest.parent().context("the manifest is in no directory")?;
     let repo = crate::tree::open(dir)?;
     let (toolchain, target) = toolchain(dir)?;
@@ -110,7 +198,7 @@ pub fn current(manifest: &Path, profile: &str, env_patterns: &[&str]) -> Result<
         profile: profile.to_string(),
         toolchain,
         target,
-        env: env_hash(env_patterns.iter().copied(), std::env::vars_os())?,
+        env: env.hash(std::env::vars_os())?,
     })
 }
 
@@ -123,7 +211,30 @@ mod tests {
     }
 
     fn hash(vars: &[(&str, &str)]) -> String {
-        env_hash(DEFAULT_ENV, env(vars)).unwrap()
+        Env::default().hash(env(vars)).unwrap()
+    }
+
+    #[test]
+    fn filter_keeps_the_listed_variables() {
+        let filter = Env { pass: vec!["PATH".into(), "LC_*".into()], hash: vec!["APP_*".into()] };
+        let vars = env(&[
+            ("PATH", "/bin"),
+            ("LC_ALL", "C"),
+            ("APP_MODE", "test"),
+            ("SECRET", "x"),
+            ("PATHS", "y"),
+        ]);
+        let (kept, removed) = filter.filter(vars);
+        assert_eq!(kept, env(&[("PATH", "/bin"), ("LC_ALL", "C"), ("APP_MODE", "test")]));
+        assert_eq!(removed, ["PATHS", "SECRET"]);
+    }
+
+    #[test]
+    fn only_the_hashed_variables_are_part_of_the_context() {
+        let filter = Env { pass: vec!["PATH".into()], hash: vec!["APP_*".into()] };
+        let hash = |vars: &[(&str, &str)]| filter.hash(env(vars)).unwrap();
+        assert_eq!(hash(&[("PATH", "/bin")]), hash(&[("PATH", "/usr/bin"), ("OTHER", "x")]));
+        assert_ne!(hash(&[("APP_MODE", "a")]), hash(&[("APP_MODE", "b")]));
     }
 
     #[test]
@@ -195,7 +306,7 @@ mod tests {
     #[test]
     fn context_of_this_repository() {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-        let context = current(&manifest, "debug", &DEFAULT_ENV).unwrap();
+        let context = current(&manifest, "debug", &Env::default()).unwrap();
         assert!(context.gitroot.ends_with(".git"), "{}", context.gitroot);
         assert_eq!(context.cargoroot, "Cargo.toml");
         assert_eq!(context.profile, "debug");
