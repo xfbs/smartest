@@ -1,3 +1,4 @@
+mod baseline;
 mod context;
 mod db;
 mod discover;

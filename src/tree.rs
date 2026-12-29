@@ -195,13 +195,13 @@ pub fn worktree_tree(repo: &Repository) -> Result<ObjectId> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::process::Command;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A repository to test against, removed when dropped.
-    struct Repo(PathBuf);
+    pub(crate) struct Repo(pub(crate) PathBuf);
 
     impl Drop for Repo {
         fn drop(&mut self) {
@@ -210,7 +210,7 @@ mod tests {
     }
 
     impl Repo {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             static COUNT: AtomicUsize = AtomicUsize::new(0);
             let name =
                 format!("tree-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
@@ -221,7 +221,7 @@ mod tests {
             repo
         }
 
-        fn command(&self) -> Command {
+        pub(crate) fn command(&self) -> Command {
             let mut command = Command::new("git");
             command
                 .current_dir(&self.0)
@@ -232,7 +232,7 @@ mod tests {
             command
         }
 
-        fn git(&self, args: &[&str]) -> String {
+        pub(crate) fn git(&self, args: &[&str]) -> String {
             let output = self.command().args(args).output().unwrap();
             assert!(
                 output.status.success(),
@@ -242,20 +242,20 @@ mod tests {
             String::from_utf8(output.stdout).unwrap().trim().to_string()
         }
 
-        fn write(&self, path: &str, content: &str) {
+        pub(crate) fn write(&self, path: &str, content: &str) {
             let path = self.0.join(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, content).unwrap();
         }
 
-        fn commit(&self) {
+        pub(crate) fn commit(&self) {
             self.git(&["add", "--all"]);
             self.git(&["commit", "--quiet", "--allow-empty", "-m", "commit"]);
         }
 
         /// The tree git itself records for the working tree, built in an
         /// index of its own so that the real one stays as the test left it.
-        fn expected(&self) -> String {
+        pub(crate) fn expected(&self) -> String {
             let index = self.0.join(".git/test-index");
             let _ = std::fs::remove_file(&index);
             let run = |args: &[&str]| {
@@ -268,12 +268,12 @@ mod tests {
             run(&["write-tree"])
         }
 
-        fn actual(&self) -> String {
+        pub(crate) fn actual(&self) -> String {
             worktree_tree(&open(&self.0).unwrap()).unwrap().to_string()
         }
 
         /// A repository with a few committed files in nested directories.
-        fn with_files() -> Self {
+        pub(crate) fn with_files() -> Self {
             let repo = Repo::new();
             repo.write("Cargo.toml", "[package]\n");
             repo.write("src/lib.rs", "pub fn one() {}\n");
