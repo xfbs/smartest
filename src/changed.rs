@@ -327,6 +327,16 @@ impl Plan {
         Ok(())
     }
 
+    /// Forget that the targets in `failed` ever passed. A pass on an
+    /// older state would otherwise still count: the files may be the same
+    /// as on the state where it failed now.
+    pub fn forget<'a>(&self, db: &Db, failed: impl IntoIterator<Item = &'a str>) -> Result<()> {
+        for target in failed {
+            db.forget_tested(&self.context, target)?;
+        }
+        Ok(())
+    }
+
     /// Remember that the targets in `passed` passed their tests, with what
     /// they were built from, and that the skipped targets still count as
     /// passed, on the state the plan was made for. Returns `false` and
@@ -983,6 +993,28 @@ mod tests {
         let error =
             Plan::new(Some(&repo.0.join("Cargo.toml")), "dev", &[], &Db::in_memory().unwrap());
         assert!(format!("{:#}", error.err().unwrap()).contains("unknown key hashed"));
+    }
+
+    #[test]
+    fn a_target_that_failed_is_tested_until_it_passes() {
+        let repo = workspace();
+        let db = Db::in_memory().unwrap();
+        // It passed on an older commit and on this one.
+        pass_all(&repo, &db);
+        repo.write("README.md", "\n");
+        repo.commit();
+        pass_all(&repo, &db);
+        assert_eq!(run(&plan(&repo, &db)), [""; 0]);
+        // Then it fails on the same files.
+        plan(&repo, &db).forget(&db, ["core"]).unwrap();
+        let after = plan(&repo, &db);
+        assert_eq!(run(&after), ["core"]);
+        assert_eq!(after.run["core"], Reason::Untested);
+        // Also after a change that is none to it, and until it passes.
+        repo.write("util/src/lib.rs", "pub fn changed() {}\n");
+        assert_eq!(run(&plan(&repo, &db)), ["core", "util"]);
+        assert!(plan(&repo, &db).record(&db, &passing(&["core"])).unwrap());
+        assert_eq!(run(&plan(&repo, &db)), ["util"]);
     }
 
     #[test]

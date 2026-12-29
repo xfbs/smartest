@@ -190,6 +190,24 @@ impl Db {
         })
     }
 
+    /// Forget every state that the target `test_target` passed on.
+    pub fn forget_tested(&self, context: &Context, test_target: &str) -> Result<usize> {
+        Ok(self.0.execute(
+            "DELETE FROM tested
+             WHERE gitroot = ?1 AND cargoroot = ?2 AND profile = ?3 AND toolchain = ?4
+               AND target = ?5 AND env = ?6 AND test_target = ?7",
+            params![
+                context.gitroot,
+                context.cargoroot,
+                context.profile,
+                context.toolchain,
+                context.target,
+                context.env,
+                test_target
+            ],
+        )?)
+    }
+
     /// Record that all tests of the target `test_target` passed on `tree`,
     /// with `inputs` saying what it was built from. Doing so again only
     /// renews the time.

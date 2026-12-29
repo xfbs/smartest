@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -382,9 +382,12 @@ fn list_one(binary: &TestBinary, env: &Vars, ignored: bool) -> Result<Vec<String
         .collect())
 }
 
-/// List the tests in every binary, `#[ignore]`d ones included.
-pub fn list(binaries: &[TestBinary], env: &Vars) -> Vec<TestCase> {
+/// List the tests in every binary, `#[ignore]`d ones included. Also
+/// returns the names of the binaries whose tests could not be listed:
+/// nothing is known about those.
+pub fn list(binaries: &[TestBinary], env: &Vars) -> (Vec<TestCase>, BTreeSet<String>) {
     let mut tests = Vec::new();
+    let mut unlisted = BTreeSet::new();
     for (index, binary) in binaries.iter().enumerate() {
         let listed = list_one(binary, env, false).and_then(|all| {
             let ignored: HashSet<String> = list_one(binary, env, true)?.into_iter().collect();
@@ -396,8 +399,11 @@ pub fn list(binaries: &[TestBinary], env: &Vars) -> Vec<TestCase> {
                 name,
                 ignored,
             })),
-            Err(error) => eprintln!("warning: skipping {error:#}"),
+            Err(error) => {
+                eprintln!("warning: skipping {error:#}");
+                unlisted.insert(binary.id.clone());
+            }
         }
     }
-    tests
+    (tests, unlisted)
 }

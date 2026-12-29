@@ -436,14 +436,17 @@ fn run(args: &RunArgs) -> Result<u8> {
     if args.verbose && !removed.is_empty() {
         eprintln!("Not handed to tests: {}", removed.join(", "));
     }
-    let mut tests = discover::list(binaries, &env);
+    let (mut tests, unlisted) = discover::list(binaries, &env);
     if let Some(plan) = plan.as_ref().filter(|_| skipping) {
         tests.retain(|test| plan.run.contains_key(&binaries[test.binary].id));
     }
     // What the targets that pass were built from, for the next run.
     let built = |plan: &Plan, failed: &BTreeSet<&str>| -> BTreeMap<String, Inputs> {
         let mut inputs = plan.inputs(&build);
-        inputs.retain(|id, _| plan.run.contains_key(id) && !failed.contains(id.as_str()));
+        // A binary whose tests could not be listed did not run any.
+        inputs.retain(|id, _| {
+            plan.run.contains_key(id) && !failed.contains(id.as_str()) && !unlisted.contains(id)
+        });
         inputs
     };
     let label = |test: &TestCase| format!("{} {}", binaries[test.binary].id, test.name);
@@ -862,6 +865,14 @@ fn run(args: &RunArgs) -> Result<u8> {
     if let Some(plan) = &plan {
         let failed: BTreeSet<&str> =
             failures.iter().map(|failure| binaries[tests[failure.0].binary].id.as_str()).collect();
+        // A target that failed is tested until it passes again, also if
+        // it passed on these very files before, and whatever kind of run
+        // this is.
+        if let Err(error) = plan.forget(&db, failed.iter().copied())
+            && args.verbose
+        {
+            eprintln!("Not forgetting what failed: {error:#}");
+        }
         let mut passed =
             if complete && !interrupted { built(plan, &failed) } else { BTreeMap::new() };
         if tracer.is_some() {

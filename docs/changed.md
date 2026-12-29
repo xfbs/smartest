@@ -36,12 +36,21 @@ One row per target that passed:
 - `toolchain`: version and commit of rustc.
 - `target`: the target triple.
 - `env`: a hash of the environment variables that may change the result,
-  see below.
+  see below, and of the version of the rules on this page. So a change to
+  the rules makes all older results void.
 - `tree`: the tree hash of the working tree.
 
 A row only counts for a run where everything but `tree` is the same. The
 time of the run is stored too, but nothing depends on it. With each row
 goes the list of the target's inputs, see below.
+
+When a test fails, all rows of its target are removed, whatever kind of
+run it is. The target is then tested until it passes again. Removing the
+row of the current state alone would not do: an older state with the same
+inputs would become the baseline, and the target would be skipped.
+
+A test binary whose tests cannot be listed, such as one with
+`harness = false`, is never remembered as passed.
 
 Every run writes rows, also one that skips nothing. A run writes none for
 the targets it tested if it had a test filter, used `--ignored`, or was
@@ -55,8 +64,12 @@ two lists. All others are removed. Names can contain `*`.
 
 - `hash`: handed to tests and part of `env`. A result only counts for
   runs where these have the same values. `RUSTFLAGS`,
-  `CARGO_ENCODED_RUSTFLAGS`, `RUSTUP_TOOLCHAIN`, `CARGO_BUILD_TARGET` and
-  `CARGO_PROFILE_*`.
+  `CARGO_ENCODED_RUSTFLAGS`, `RUSTUP_TOOLCHAIN`, `RUSTC_BOOTSTRAP`,
+  `CARGO_BUILD_*`, `CARGO_PROFILE_*`, `CARGO_TARGET_*`, and what build
+  scripts compile C code with: `CC`, `CXX`, `AR`, `CFLAGS`, `CXXFLAGS`,
+  `LDFLAGS`, `CC_*`, `CXX_*`, `AR_*`, `CFLAGS_*` and `CXXFLAGS_*`. Not
+  `CARGO_BUILD_JOBS`, `CARGO_TARGET_DIR` and `CARGO_BUILD_TARGET_DIR`,
+  which are passed on only.
 - `pass`: handed to tests and taken not to change a result. `PATH`,
   `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `TMP`, `TEMP`, `TERM`,
   `COLORTERM`, `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE`, `FORCE_COLOR`,
