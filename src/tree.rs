@@ -5,9 +5,6 @@
 //! Only the trees on the way to a changed file are loaded and hashed again.
 //! Every other tree keeps the hash it has in the checked out commit.
 
-// Not wired into the runner yet.
-#![allow(dead_code)]
-
 use anyhow::{Context, Result};
 use gix::bstr::{BString, ByteSlice};
 use gix::objs::tree::{Entry, EntryKind, EntryMode};
@@ -231,6 +228,22 @@ fn split<'a>(node: Option<&Node<'a>>) -> (Option<(EntryMode, ObjectId)>, Option<
     }
 }
 
+/// Whether the working tree, given as the tree of `HEAD` with `dirty` on
+/// top, has a file at `path`. A file that git ignores is not in it.
+pub fn contains(repo: &Repository, head: ObjectId, dirty: &Dirty, path: &[u8]) -> Result<bool> {
+    let Dirty::Dir(dirty) = dirty else { unreachable!("the root is a directory") };
+    let mut dir: Dir = (Some(head), Some(dirty));
+    let mut names = path.split(|byte| *byte == b'/').peekable();
+    while let Some(name) = names.next() {
+        match level(repo, dir)?.get(name.as_bstr()) {
+            Some(Node::Leaf { .. }) => return Ok(names.peek().is_none()),
+            Some(Node::Dir(inner)) => dir = *inner,
+            None => return Ok(false),
+        }
+    }
+    Ok(false)
+}
+
 /// Add to `changed` the path of every file that differs between two directories.
 fn compare(
     repo: &Repository,
@@ -285,6 +298,7 @@ pub fn changed(
 
 /// The tree hash of the working tree: the one that `git add --all` and a
 /// commit would record.
+#[cfg(test)]
 pub fn worktree_tree(repo: &Repository) -> Result<ObjectId> {
     let Dirty::Dir(dirty) = dirty(repo)? else { unreachable!("the root is a directory") };
     let tree = rebuild(repo, Some(head_tree(repo)?), &dirty)?;
@@ -711,6 +725,27 @@ pub(crate) mod tests {
             output.split('\0').filter(|path| !path.is_empty()).map(String::from).collect();
         paths.sort();
         paths
+    }
+
+    #[test]
+    fn contains_tracked_and_new_files_but_not_ignored_ones() {
+        let repo = Repo::with_files();
+        repo.write(".gitignore", "ignored/\n");
+        repo.commit();
+        repo.write("new/file.txt", "new\n");
+        repo.write("ignored/Cargo.toml", "[package]\n");
+        std::fs::remove_file(repo.0.join("tests/it.rs")).unwrap();
+        let git = open(&repo.0).unwrap();
+        let (head, dirty) = (head_tree(&git).unwrap(), dirty(&git).unwrap());
+        let has = |path: &str| contains(&git, head, &dirty, path.as_bytes()).unwrap();
+        assert!(has("Cargo.toml"));
+        assert!(has("src/nested/deep/mod.rs"));
+        assert!(has("new/file.txt"));
+        assert!(!has("ignored/Cargo.toml"));
+        assert!(!has("tests/it.rs"));
+        assert!(!has("src"));
+        assert!(!has("src/lib.rs/below"));
+        assert!(!has("nowhere.txt"));
     }
 
     #[test]

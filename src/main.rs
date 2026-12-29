@@ -1,4 +1,5 @@
 mod baseline;
+mod changed;
 mod context;
 mod db;
 mod discover;
@@ -8,10 +9,12 @@ mod tree;
 mod ui;
 
 use anyhow::{Context, Result, bail};
+use changed::Plan;
 use clap::Parser;
 use db::{Db, Estimate, Record};
 use discover::{CargoOpts, TestBinary, TestCase};
 use sched::{Budget, Used};
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -94,6 +97,10 @@ struct RunArgs {
     packages: Vec<String>,
     #[arg(long)]
     release: bool,
+    /// Skip the packages that did not change since their tests last passed
+    /// on a state in the git history. See docs/changed.md
+    #[arg(long)]
+    changed: bool,
     /// Run only the tests marked `#[ignore]`
     #[arg(long)]
     ignored: bool,
@@ -295,12 +302,42 @@ fn seconds(duration: f64) -> String {
 }
 
 fn run(args: &RunArgs) -> Result<u8> {
+    let profile = if args.release { "release" } else { "dev" };
+    let db = Db::open()?;
+    // Every run takes part in the bookkeeping, so that there is something
+    // to compare with once `--changed` is used.
+    let manifest = args.manifest_path.as_deref();
+    let mut plan = match Plan::new(manifest, profile, &args.packages, &db) {
+        Ok(plan) => Some(plan),
+        Err(error) => {
+            if args.changed {
+                eprintln!("Testing everything: cannot tell what changed ({error:#})");
+            }
+            None
+        }
+    };
+    let mut packages = args.packages.clone();
+    if let Some(plan) = &mut plan {
+        if !args.changed {
+            plan.run_all();
+        } else {
+            eprintln!("{}", plan.summary());
+            if plan.run.is_empty() {
+                plan.record(&db, &BTreeSet::new())?;
+                return Ok(0);
+            }
+            if !plan.skipped.is_empty() {
+                packages = plan.run.keys().cloned().collect();
+            }
+        }
+    }
+    // Results only count for a package when all of its tests ran.
+    let complete = args.filters.is_empty() && !args.ignored;
     let opts = CargoOpts {
         manifest_path: args.manifest_path.as_ref(),
-        packages: &args.packages,
+        packages: &packages,
         release: args.release,
     };
-    let profile = if args.release { "release" } else { "dev" };
     let binaries = discover::build(&opts)?;
     let mut tests = discover::list(&binaries);
     let label = |test: &TestCase| format!("{} {}", binaries[test.binary].id, test.name);
@@ -317,10 +354,15 @@ fn run(args: &RunArgs) -> Result<u8> {
         count => format!(", {count} ignored"),
     };
     if tests.is_empty() {
+        // Changed packages without tests have nothing that could fail.
+        if let Some(plan) = plan.as_ref().filter(|_| args.changed && complete) {
+            plan.record(&db, &plan.run.keys().cloned().collect())?;
+            eprintln!("No tests in the packages that changed{skipped_note}");
+            return Ok(0);
+        }
         bail!("no tests to run{skipped_note}");
     }
 
-    let db = Db::open()?;
     let history = if args.naive { Default::default() } else { db.estimates(profile)? };
     let known: Vec<Option<Estimate>> = tests
         .iter()
@@ -696,6 +738,27 @@ fn run(args: &RunArgs) -> Result<u8> {
         seconds(total_cpu.as_secs_f64()),
         peak_concurrency,
     );
+    if let Some(plan) = &plan {
+        let failed: BTreeSet<&str> = failures
+            .iter()
+            .map(|failure| binaries[tests[failure.0].binary].package.as_str())
+            .collect();
+        let passed: BTreeSet<String> = plan
+            .run
+            .keys()
+            .filter(|package| complete && !interrupted && !failed.contains(package.as_str()))
+            .cloned()
+            .collect();
+        let anything = !passed.is_empty() || !plan.skipped.is_empty();
+        match plan.record(&db, &passed) {
+            Ok(false) if anything => eprintln!(
+                "{}",
+                ui.paint(ui::DIM, "Files changed during the run: not remembering what passed")
+            ),
+            Err(error) if args.verbose => eprintln!("Not remembering what passed: {error:#}"),
+            _ => {}
+        }
+    }
     Ok(if interrupted {
         EXIT_INTERRUPTED
     } else if failures.is_empty() {

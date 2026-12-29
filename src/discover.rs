@@ -11,6 +11,8 @@ use std::sync::OnceLock;
 pub struct TestBinary {
     /// `package` for unit tests, `package::target` for everything else.
     pub id: String,
+    /// Name of the package the binary belongs to.
+    pub package: String,
     pub path: PathBuf,
     /// Directory of the package's Cargo.toml; cargo runs tests from there.
     pub manifest_dir: PathBuf,
@@ -241,7 +243,8 @@ pub fn build(opts: &CargoOpts) -> Result<Vec<TestBinary>> {
             env.push((LIBRARY_PATH.into(), joined));
         }
         binaries.push(TestBinary {
-            id: if is_lib { package } else { format!("{package}::{target}") },
+            id: if is_lib { package.clone() } else { format!("{package}::{target}") },
+            package,
             path,
             manifest_dir,
             env,

@@ -148,7 +148,6 @@ impl Db {
 
     /// Record that all tests of `package` passed on `tree`. Doing so again
     /// only renews the time.
-    #[allow(dead_code)] // Not wired into the runner yet.
     pub fn record_tested(&self, context: &Context, tree: &str, package: &str) -> Result<()> {
         self.0.execute(
             "INSERT INTO tested (gitroot, cargoroot, profile, toolchain, target, env, tree, package)
@@ -170,7 +169,6 @@ impl Db {
 
     /// Every tree with tests that passed in this context, and the packages
     /// that passed on it.
-    #[allow(dead_code)] // Not wired into the runner yet.
     pub fn tested(&self, context: &Context) -> Result<HashMap<String, HashSet<String>>> {
         let mut statement = self.0.prepare(
             "SELECT tree, package FROM tested

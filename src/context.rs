@@ -1,9 +1,6 @@
 //! What a test result depends on besides the files in the repository: the
 //! compiler, the target and some of the environment.
 
-// Not wired into the runner yet.
-#![allow(dead_code)]
-
 use crate::db::Context;
 use anyhow::{Context as _, Result, bail};
 use std::ffi::OsString;

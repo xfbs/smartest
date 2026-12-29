@@ -1,9 +1,6 @@
 //! Finding the baseline of a run: the nearest state in the history of the
 //! working tree on which a package's tests passed.
 
-// Not wired into the runner yet.
-#![allow(dead_code)]
-
 use anyhow::Result;
 use gix::revision::walk::Sorting;
 use gix::traverse::commit::simple::CommitTimeOrder;

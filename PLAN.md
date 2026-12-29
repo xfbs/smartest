@@ -222,7 +222,14 @@ smartest 1.5 s (estimated 1.5 s), nextest 1.9 s; 22.4 s of CPU time, up to 18 te
    - Retries: a failed test runs again right away with a weight of at least one core. If it fails again, it runs alone after all others (`--retries`, default 1; 0 turns both off). A test that passes in the end is flaky and does not fail the run. With more than 10 tests failing twice, they are taken as broken and the alone stage is skipped. The history records the attempt number: passing on attempt 2 is random flakiness, passing only on attempt 3 is sensitivity to load.
    - The environment cargo sets for tests: `CARGO_PKG_*`, `CARGO_MANIFEST_*`, `CARGO_BIN_EXE_<name>`, the library search path.
    - Ignored tests: counted in the summary, `--ignored`, `--include-ignored`.
-4. **Change detection**: `--changed-since`, `--dirty`, `--staged`. Independent of scheduling, so it can come first if it turns out to be the more useful feature.
+4. **Change detection**: `--changed` skips packages that did not change since their tests last passed, see `docs/changed.md`. Done: tested trees in the database, tree hash of the working tree, baseline from the git history, changed files to packages and their dependents. Open:
+   - `Cargo.lock` changes scoped to the packages whose dependencies changed.
+   - Config file with the environment variables to hash.
+   - Compile inputs from cargo's dep-info files.
+   - Files opened by tests, recorded with an `LD_PRELOAD` shim. With this and dep-info, files outside all packages no longer have to mean "everything".
+   - Baselines on states that were tested but never committed.
+   - git filters for dirty files, `--target`, cleaning up old rows, a warning for path dependencies outside the repository.
+   - Make it the default.
 5. **Broker**: socket and machine-wide budget, for coordination between runs and a memory limit that follows what is free now rather than what was free at launch.
 6. **Better measurements and feedback**: cgroups for child processes, PSI to back off under pressure, `--wrap valgrind`.
 
