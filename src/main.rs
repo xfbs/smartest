@@ -904,6 +904,12 @@ fn run(args: &RunArgs) -> Result<u8> {
         }
     }
     let _ = std::fs::remove_dir_all(&log_dir);
+    // Results of states that nobody came back to in months.
+    if let Err(error) = db.clean_up_if_due()
+        && args.verbose
+    {
+        eprintln!("Not cleaning up old results: {error:#}");
+    }
     Ok(if interrupted {
         EXIT_INTERRUPTED
     } else if failures.is_empty() {

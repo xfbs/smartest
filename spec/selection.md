@@ -160,6 +160,14 @@ Consequences:
 - Undoing a change that broke a target skips it again: the tree it passed on is
   the nearest result.
 
+## Cleaning up
+
+Once a day, at the end of a run, smartest removes the results that were
+written more than 90 days ago, and the lists of inputs that no result
+refers to any more. A result that is in use does not get that old: every
+run writes the results of the current tree again. So this only costs a
+full run on a state that nobody came back to in 90 days.
+
 ## When nothing is skipped
 
 - With `--force-all`.

@@ -1,14 +1,19 @@
 //! History of test executions, and the per-test estimates derived from it.
 
 use anyhow::{Context as _, Result};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// How many of the most recent passing runs an estimate is based on.
 const WINDOW: usize = 5;
 /// Safety margin on memory: overshooting memory is worse than overshooting CPU.
 const MEMORY_MARGIN: f64 = 1.2;
+/// How long a result is kept after it was last written.
+const KEEP_RESULTS: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+/// How often old results are looked for.
+const CLEAN_UP_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// Lowest CPU weight a test can have. Caps concurrency at 10 tests per core.
 pub const MIN_CPU: f64 = 0.1;
 
@@ -144,6 +149,11 @@ impl Db {
                 failed_at INTEGER NOT NULL DEFAULT (unixepoch()),
                 PRIMARY KEY (gitroot, cargoroot, profile, toolchain, target, env, tree, test_target)
             ) WITHOUT ROWID;
+            -- When the old rows were last cleaned up.
+            CREATE TABLE IF NOT EXISTS upkeep (
+                task TEXT PRIMARY KEY,
+                done_at INTEGER NOT NULL
+            ) WITHOUT ROWID;
             -- Lists of files, by their hash. Many rows share a list.
             CREATE TABLE IF NOT EXISTS inputs (
                 hash TEXT PRIMARY KEY,
@@ -209,6 +219,41 @@ impl Db {
                 self.0.execute("DELETE FROM tested", [])?
             }
         })
+    }
+
+    /// Remove the results that are older than `keep` at the time `now`,
+    /// in seconds since 1970, and the lists of files that no result
+    /// refers to any more. Returns the number of results removed.
+    pub fn clean_up(&self, now: i64, keep: Duration) -> Result<usize> {
+        let before = now - keep.as_secs() as i64;
+        let mut removed = self.0.execute("DELETE FROM tested WHERE tested_at < ?1", [before])?;
+        removed += self.0.execute("DELETE FROM failed WHERE failed_at < ?1", [before])?;
+        self.0.execute(
+            "DELETE FROM inputs WHERE hash NOT IN
+                (SELECT value FROM tested, json_each(tested.inputs))",
+            [],
+        )?;
+        Ok(removed)
+    }
+
+    /// Clean up as above, unless that was done within the last day.
+    /// Results that are in use are written again by every run, so only
+    /// those of states that nobody came back to get old.
+    pub fn clean_up_if_due(&self) -> Result<usize> {
+        let now: i64 = self.0.query_row("SELECT unixepoch()", [], |row| row.get(0))?;
+        let last: Option<i64> = self
+            .0
+            .query_row("SELECT done_at FROM upkeep WHERE task = 'clean up'", [], |row| row.get(0))
+            .optional()?;
+        if last.is_some_and(|last| now - last < CLEAN_UP_EVERY.as_secs() as i64) {
+            return Ok(0);
+        }
+        self.0.execute(
+            "INSERT INTO upkeep (task, done_at) VALUES ('clean up', ?1)
+             ON CONFLICT DO UPDATE SET done_at = excluded.done_at",
+            [now],
+        )?;
+        self.clean_up(now, KEEP_RESULTS)
     }
 
     /// Record that a test of the target `test_target` failed on `tree`.
@@ -567,6 +612,40 @@ mod tests {
         db.record_tested(&context(), TREE_A, "core", r#"{"own":"1"}"#).unwrap();
         db.record_tested(&context(), TREE_A, "core", r#"{"own":"2"}"#).unwrap();
         assert_eq!(db.tested(&context()).unwrap()[TREE_A]["core"], r#"{"own":"2"}"#);
+    }
+
+    #[test]
+    fn old_results_and_their_lists_are_cleaned_up() {
+        let db = Db::in_memory().unwrap();
+        let context = context();
+        for (hash, files) in [("h-old", "old.rs"), ("h-new", "new.rs"), ("h-both", "both.rs")] {
+            db.store_files(hash, files).unwrap();
+        }
+        db.record_tested(&context, TREE_A, "old", r#"{"own":"h-old","lib:x":"h-both"}"#).unwrap();
+        db.record_tested(&context, TREE_B, "new", r#"{"own":"h-new","lib:x":"h-both"}"#).unwrap();
+        db.record_failed(&context, TREE_A, "broken-long-ago").unwrap();
+        db.record_failed(&context, TREE_B, "broken-now").unwrap();
+        let day = 24 * 60 * 60;
+        let now: i64 = db.0.query_row("SELECT unixepoch()", [], |row| row.get(0)).unwrap();
+        for table in ["tested", "failed"] {
+            let column = if table == "tested" { "tested_at" } else { "failed_at" };
+            let sql = format!("UPDATE {table} SET {column} = ?1 WHERE tree = ?2");
+            db.0.execute(&sql, params![now - 100 * day, TREE_A]).unwrap();
+        }
+        // Not due yet at first: the table says when it was last done.
+        assert_eq!(db.clean_up_if_due().unwrap(), 2);
+        assert_eq!(db.clean_up_if_due().unwrap(), 0);
+
+        let tested = db.tested(&context).unwrap();
+        assert_eq!(tested.keys().collect::<Vec<_>>(), [TREE_B]);
+        assert_eq!(db.failed(&context).unwrap().keys().collect::<Vec<_>>(), [TREE_B]);
+        assert_eq!(db.files("h-old").unwrap(), None);
+        assert!(db.files("h-new").unwrap().is_some());
+        assert!(db.files("h-both").unwrap().is_some());
+        // Nothing is too old for a longer memory.
+        assert_eq!(db.clean_up(now, Duration::from_secs(200 * day as u64)).unwrap(), 0);
+        assert_eq!(db.clean_up(now + 100 * day, KEEP_RESULTS).unwrap(), 2);
+        assert_eq!(db.files("h-both").unwrap(), None);
     }
 
     #[test]
