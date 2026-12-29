@@ -6,6 +6,7 @@ mod discover;
 mod impact;
 mod inputs;
 mod sched;
+mod trace;
 mod tree;
 mod ui;
 
@@ -24,6 +25,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
+use trace::Tracer;
 use ui::{Progress, Status, TestLine, Ui};
 
 /// Memory assumed for a test without history when no other test has history either.
@@ -140,6 +142,11 @@ struct RunArgs {
     /// filter, --ignored and --include-ignored turn the skipping off as well.
     #[arg(long)]
     force_all: bool,
+    /// Do not record which files the tests use. A target that is tested
+    /// this way is rerun for any change to its package or to one that it
+    /// depends on.
+    #[arg(long)]
+    no_trace: bool,
     /// Run only the tests marked `#[ignore]`
     #[arg(long)]
     ignored: bool,
@@ -303,9 +310,18 @@ fn mem_available_kb() -> Result<u64> {
 }
 
 /// Start one test in a process group of its own. Output goes to `log`.
-fn start(binary: &TestBinary, test: &TestCase, log: &Path) -> Result<libc::pid_t> {
+fn start(
+    binary: &TestBinary,
+    test: &TestCase,
+    log: &Path,
+    tracer: Option<&Tracer>,
+) -> Result<libc::pid_t> {
     let out = File::create(log)?;
     let mut cmd = discover::command(binary);
+    if let Some(tracer) = tracer {
+        // Retries add to the same file: what any attempt used counts.
+        tracer.apply(&mut cmd, &log.with_extension("trace"));
+    }
     cmd.args(["--exact", &test.name, "--nocapture"]).stdout(out.try_clone()?).stderr(out);
     if test.ignored {
         cmd.arg("--ignored");
@@ -537,6 +553,20 @@ fn run(args: &RunArgs) -> Result<u8> {
 
     let log_dir = std::env::temp_dir().join(format!("smartest-{}", std::process::id()));
     std::fs::create_dir_all(&log_dir)?;
+    // The library that records which files the tests use lives next to
+    // the database.
+    let tracer = match plan.as_ref().filter(|_| !args.no_trace) {
+        Some(plan) => {
+            let dir = db::default_path().parent().map(Path::to_path_buf).unwrap_or_default();
+            Tracer::new(&dir, plan.root()).unwrap_or_else(|error| {
+                if args.verbose {
+                    eprintln!("Not recording the files that tests use: {error:#}");
+                }
+                None
+            })
+        }
+        None => None,
+    };
     let (sender, receiver) = mpsc::channel();
     let started = Instant::now();
     let mut used = Used::default();
@@ -613,7 +643,8 @@ fn run(args: &RunArgs) -> Result<u8> {
                 let log = log_dir.join(format!("{index}.log"));
                 let since = Instant::now();
                 attempts[index] += 1;
-                let pid = start(&binaries[tests[index].binary], &tests[index], &log)?;
+                let pid =
+                    start(&binaries[tests[index].binary], &tests[index], &log, tracer.as_ref())?;
                 let reap = Arc::new(Mutex::new(Reap::default()));
                 running.push(Running {
                     test: index,
@@ -785,7 +816,6 @@ fn run(args: &RunArgs) -> Result<u8> {
         }
     })?;
     ui.clear();
-    let _ = std::fs::remove_dir_all(&log_dir);
 
     for (index, what, output) in &failures {
         let header = format!("--- {what}: {} ---", label(&tests[*index]));
@@ -824,7 +854,22 @@ fn run(args: &RunArgs) -> Result<u8> {
     if let Some(plan) = &plan {
         let failed: BTreeSet<&str> =
             failures.iter().map(|failure| binaries[tests[failure.0].binary].id.as_str()).collect();
-        let passed = if complete && !interrupted { built(plan, &failed) } else { BTreeMap::new() };
+        let mut passed =
+            if complete && !interrupted { built(plan, &failed) } else { BTreeMap::new() };
+        if tracer.is_some() {
+            let mut traces: BTreeMap<String, Vec<PathBuf>> =
+                passed.keys().map(|id| (id.clone(), Vec::new())).collect();
+            for (index, test) in tests.iter().enumerate() {
+                if let Some(files) = traces.get_mut(&binaries[test.binary].id) {
+                    files.push(log_dir.join(format!("{index}.trace")));
+                }
+            }
+            if let Err(error) = plan.add_reads(&mut passed, &traces)
+                && args.verbose
+            {
+                eprintln!("Not remembering the files that tests used: {error:#}");
+            }
+        }
         let anything = !passed.is_empty() || !plan.skipped.is_empty();
         match plan.record(&db, &passed) {
             Ok(false) if anything => eprintln!(
@@ -835,6 +880,7 @@ fn run(args: &RunArgs) -> Result<u8> {
             _ => {}
         }
     }
+    let _ = std::fs::remove_dir_all(&log_dir);
     Ok(if interrupted {
         EXIT_INTERRUPTED
     } else if failures.is_empty() {

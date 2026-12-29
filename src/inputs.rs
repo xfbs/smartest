@@ -22,7 +22,7 @@ pub type Inputs = BTreeMap<String, BTreeSet<String>>;
 
 /// `path` without `.` and `..` parts, as far as that can be told from the
 /// path alone.
-fn normalize(path: &Path) -> PathBuf {
+pub fn normalize(path: &Path) -> PathBuf {
     let mut normal = PathBuf::new();
     for component in path.components() {
         match component {

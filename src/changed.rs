@@ -7,11 +7,14 @@ use crate::db::{Context, Db};
 use crate::discover::Build;
 use crate::impact::Workspace;
 use crate::inputs::{self, Inputs, Roots, Units};
-use crate::{context, impact, tree};
+use crate::{context, impact, trace, tree};
 use anyhow::{Context as _, Result, bail};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+/// The group of the inputs that the tests of a target used at run time.
+pub const READ: &str = "read";
 
 /// Why a target has to be tested.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,8 +176,17 @@ impl Plan {
         }
         // Files that are known to be a source of something. A changed file
         // that is not among them is new, or is not source code.
-        let known: BTreeSet<&String> =
-            inputs.values().flat_map(|(groups, _)| groups.values().flatten()).collect();
+        let known = |read: bool| -> BTreeSet<&String> {
+            let groups = inputs.values().flat_map(|(groups, _)| groups);
+            groups
+                .filter(|(name, _)| (*name == READ) == read)
+                .flat_map(|(_, files)| files)
+                .collect()
+        };
+        // Those that a build read, and those that only tests used. Only a
+        // target whose tests were watched can do without a file of the
+        // latter kind.
+        let (known, known_read) = (known(false), known(true));
 
         // What changed since a baseline is the same for every target with that baseline.
         let mut changes: HashMap<gix::ObjectId, Vec<String>> = HashMap::new();
@@ -209,7 +221,9 @@ impl Plan {
                     let group = groups.iter().find(|(_, files)| inputs::is_input(files, file));
                     if let Some((group, _)) = group {
                         detail.changes.push((file.clone(), group.clone()));
-                    } else if !known.contains(file) {
+                    } else if !known.contains(file)
+                        && !(groups.contains_key(READ) && known_read.contains(file))
+                    {
                         // Not a source of anything, as far as is known: it
                         // goes by the directory it is in.
                         match workspace.owner(file.as_bytes()) {
@@ -273,6 +287,36 @@ impl Plan {
         let units = Units::new(build, &self.workspace, &self.roots);
         let binaries = build.binaries.iter();
         binaries.map(|binary| (binary.id.clone(), units.inputs(&self.workspace, binary))).collect()
+    }
+
+    /// The root of the working tree. What tests use below it is recorded.
+    pub fn root(&self) -> &Path {
+        &self.roots.repo
+    }
+
+    /// Add what the tests of the targets in `passed` used at run time.
+    /// `traces` has the files with the records of each test of a target.
+    pub fn add_reads(
+        &self,
+        passed: &mut BTreeMap<String, Inputs>,
+        traces: &BTreeMap<String, Vec<PathBuf>>,
+    ) -> Result<()> {
+        let dir = self.manifest.parent().context("the manifest is in no directory")?;
+        let repo = tree::open(dir)?;
+        for (target, inputs) in passed {
+            let Some(files) = traces.get(target) else { continue };
+            let texts: Vec<String> =
+                files.iter().map_while(|file| std::fs::read_to_string(file).ok()).collect();
+            // A test without records was not watched, for example because
+            // it is linked statically. Then nothing is known about the
+            // target.
+            if texts.len() < files.len() {
+                continue;
+            }
+            let paths = texts.iter().flat_map(|text| trace::parse(text, &self.roots)).collect();
+            inputs.insert(READ.to_string(), trace::minimal(trace::visible(&repo, paths)?));
+        }
+        Ok(())
     }
 
     /// Remember that the targets in `passed` passed their tests, with what
@@ -741,6 +785,81 @@ mod tests {
         assert_eq!(api["lib:core"], core["own"]);
         assert_eq!(api["package:core"], core["package:core"]);
         assert_eq!(inputs["util"]["own"], group(&["util/src/lib.rs"]));
+    }
+
+    /// Everything passed, and the tests of `watched` were watched: only
+    /// those of `app::api` used a file.
+    fn pass_watched(repo: &Repo, db: &Db, watched: &[&str]) {
+        let mut passed = passing(&ALL);
+        for target in watched {
+            let read = if *target == "app::api" {
+                group(&["app/tests/data/sample.json"])
+            } else {
+                group(&[])
+            };
+            passed.get_mut(*target).unwrap().insert(READ.to_string(), read);
+        }
+        assert!(plan(repo, db).record(db, &passed).unwrap());
+    }
+
+    #[test]
+    fn a_file_that_tests_use_reruns_the_targets_that_used_it() {
+        let repo = workspace();
+        let db = Db::in_memory().unwrap();
+        pass_watched(&repo, &db, &ALL);
+        repo.write("app/tests/data/sample.json", "{ }\n");
+        let plan = plan(&repo, &db);
+        assert_eq!(run(&plan), ["app::api"]);
+        assert_eq!(
+            plan.details["app::api"].changes,
+            [("app/tests/data/sample.json".to_string(), READ.to_string())]
+        );
+    }
+
+    #[test]
+    fn a_target_that_was_not_watched_may_use_any_file_of_its_package() {
+        let repo = workspace();
+        let db = Db::in_memory().unwrap();
+        pass_watched(&repo, &db, &["app::api", "core", "util"]);
+        repo.write("app/tests/data/sample.json", "{ }\n");
+        assert_eq!(run(&plan(&repo, &db)), ["app", "app::api"]);
+    }
+
+    #[test]
+    fn records_of_tests_become_inputs() {
+        let repo = workspace();
+        let db = Db::in_memory().unwrap();
+        let plan = plan(&repo, &db);
+        let root = plan.root().to_str().unwrap().to_string();
+        let record = |name: &str, lines: &[&str]| {
+            let lines: String =
+                lines.iter().map(|line| line.replace("ROOT", &root) + "\n").collect();
+            let path = repo.0.join("target").join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, lines).unwrap();
+            path
+        };
+        let traces = BTreeMap::from([
+            (
+                "app::api".to_string(),
+                vec![
+                    record(
+                        "1.trace",
+                        &["f ROOT/app/tests/data/sample.json", "f ROOT/target/debug/app"],
+                    ),
+                    record("2.trace", &["d ROOT/app/tests/data", "f ROOT/app/../core/missing.txt"]),
+                ],
+            ),
+            // The second test left no records.
+            ("app".to_string(), vec![record("3.trace", &[]), repo.0.join("target/none.trace")]),
+            ("core".to_string(), vec![]),
+        ]);
+        let mut passed = passing(&ALL);
+        plan.add_reads(&mut passed, &traces).unwrap();
+        assert_eq!(passed["app::api"][READ], group(&["app/tests/data/", "core/missing.txt"]));
+        assert_eq!(passed["core"][READ], group(&[]));
+        assert!(!passed["app"].contains_key(READ));
+        assert!(!passed["util"].contains_key(READ));
     }
 
     #[test]

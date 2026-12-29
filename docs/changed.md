@@ -4,6 +4,7 @@
 tests last passed.
 
     cargo smartest --force-all         test all targets
+    cargo smartest --no-trace          do not record the files that tests use
     cargo smartest explain <name>      say why a target is tested or skipped
     cargo smartest cache clear-tests   forget what passed in this project
 
@@ -13,10 +14,10 @@ for every project.
 ## The idea
 
 The state of a checkout is its git tree hash. When all tests of a target
-pass, smartest remembers the hash and the files the target was built from.
-On the next run it looks for the nearest remembered state in the git
-history, lists the files that differ from it, and tests only the targets
-that were built from one of those files.
+pass, smartest remembers the hash, the files the target was built from and
+the files its tests used. On the next run it looks for the nearest
+remembered state in the git history, lists the files that differ from it,
+and tests only the targets that one of those files is an input of.
 
 A target is what cargo builds a test binary for: the library of a package
 with its unit tests (`app`), a binary (`app::tool`) or an integration test
@@ -88,11 +89,35 @@ kept in groups:
   with `rerun-if-changed`. A build script that names nothing depends on
   the whole directory of its package.
 
+- `read`: the files its tests used at run time, see below.
+
 Environment variables are inputs as well, with their value: those read
 with `env!` or `option_env!`, and those of `rerun-if-env-changed`.
 
 Dev-dependencies count for the package itself, but not for the packages
 that depend on it.
+
+## Files that tests use
+
+Each test runs with a small library loaded into it through `LD_PRELOAD`.
+It is built from `preload/lib.rs`, embedded in smartest and written next to
+the database on first use. It wraps the functions of libc that take a
+path and records, for paths in the repository:
+
+- Files that are opened for reading: `open`, `openat`, `fopen`.
+- Paths that are checked: `stat`, `lstat`, `fstatat`, `statx`, `access`.
+- Directories that are listed: `opendir`. Such a directory stands for
+  everything below it, so a new file in it counts.
+- Programs that are run by path: `execve`, `execvp`, `posix_spawn`.
+
+A path is recorded whether it exists or not: a test that looks for an
+optional file is rerun when the file appears. Programs that a test starts
+are recorded too. Files that are only written are not.
+
+When all tests of a target pass, the paths that git does not ignore
+become its `read` inputs. A target has none if one of its tests left no
+record: with `--no-trace`, on a platform other than Linux with glibc on
+x86_64 or aarch64, or if the test binary is linked statically.
 
 ## From changed files to targets
 
@@ -102,8 +127,9 @@ working tree. The inputs are those of the baseline. A target is tested if:
 - A changed file is one of its inputs, or is below a directory that is.
 - A variable among its inputs has another value now.
 - A changed file is not an input of any target, and is in the directory of
-  its package or of one it depends on. This covers new files, and files
-  that tests read at run time.
+  its package or of one it depends on. This covers new files. A file that
+  only tests used counts as no input here for a target without `read`
+  inputs: its tests may have used it too.
 - A changed file stands for everything: the workspace's `Cargo.toml`,
   `Cargo.lock`, `rust-toolchain`, `rust-toolchain.toml` and
   `.cargo/config.toml`, also in directories above the workspace, and every
@@ -134,10 +160,15 @@ like any other if they did not change.
 
 ## Limits
 
-- A test that reads a file of a package it does not depend on at run time
-  is not rerun when that file changes. Nor is it when the file is a source
-  of another target, such as a test that reads `src/lib.rs` of another
-  package.
+- Programs that are linked statically or make system calls themselves,
+  such as Go programs, are not seen by the library. If a test starts one,
+  the files it reads are missed.
+- Files that a test reaches in other ways are missed: through `openat2`,
+  `io_uring`, `readlink` or `realpath` alone, or by a path that leads into
+  the repository through a symbolic link.
+- A target without `read` inputs is not rerun when a file changes that its
+  tests read from a package it does not depend on.
+- A test that is `#[ignore]`d is not run, so what it would use is unknown.
 - Which crates a target really uses is not known: a change to a
   dependency of its package reruns it either way.
 - Files that git ignores are invisible, also when tests read them.
