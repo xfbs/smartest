@@ -176,17 +176,12 @@ impl Plan {
         }
         // Files that are known to be a source of something. A changed file
         // that is not among them is new, or is not source code.
-        let known = |read: bool| -> BTreeSet<&String> {
-            let groups = inputs.values().flat_map(|(groups, _)| groups);
-            groups
-                .filter(|(name, _)| (*name == READ) == read)
-                .flat_map(|(_, files)| files)
-                .collect()
-        };
-        // Those that a build read, and those that only tests used. Only a
-        // target whose tests were watched can do without a file of the
-        // latter kind.
-        let (known, known_read) = (known(false), known(true));
+        let known: BTreeSet<&String> = inputs
+            .values()
+            .flat_map(|(groups, _)| groups)
+            .filter(|(name, _)| *name != READ)
+            .flat_map(|(_, files)| files)
+            .collect();
 
         // What changed since a baseline is the same for every target with that baseline.
         let mut changes: HashMap<gix::ObjectId, Vec<String>> = HashMap::new();
@@ -221,11 +216,11 @@ impl Plan {
                     let group = groups.iter().find(|(_, files)| inputs::is_input(files, file));
                     if let Some((group, _)) = group {
                         detail.changes.push((file.clone(), group.clone()));
-                    } else if !known.contains(file)
-                        && !(groups.contains_key(READ) && known_read.contains(file))
-                    {
-                        // Not a source of anything, as far as is known: it
-                        // goes by the directory it is in.
+                    } else if !groups.contains_key(READ) && !known.contains(file) {
+                        // The tests of this target were not watched, so
+                        // there is no telling which files they use. A
+                        // file that is not a source of anything goes by
+                        // the directory it is in.
                         match workspace.owner(file.as_bytes()) {
                             None => {
                                 everything = Some(file.clone());
@@ -785,6 +780,8 @@ mod tests {
         assert_eq!(api["lib:core"], core["own"]);
         assert_eq!(api["package:core"], core["package:core"]);
         assert_eq!(inputs["util"]["own"], group(&["util/src/lib.rs"]));
+        // A build script that may appear is an input too.
+        assert_eq!(inputs["util"]["package:util"], group(&["util/Cargo.toml", "util/build.rs"]));
     }
 
     /// Everything passed, and the tests of `watched` were watched: only
@@ -814,6 +811,57 @@ mod tests {
             plan.details["app::api"].changes,
             [("app/tests/data/sample.json".to_string(), READ.to_string())]
         );
+    }
+
+    /// What runs after `edit`, starting from a state where everything
+    /// passed with its tests watched.
+    fn run_watched_after(edit: impl FnOnce(&Repo)) -> Vec<String> {
+        let repo = workspace();
+        let db = Db::in_memory().unwrap();
+        pass_watched(&repo, &db, &ALL);
+        edit(&repo);
+        plan(&repo, &db).run.keys().cloned().collect()
+    }
+
+    #[test]
+    fn a_file_that_nothing_uses_reruns_nothing() {
+        let none: [&str; 0] = [];
+        // In a package, in no package, new or not.
+        assert_eq!(run_watched_after(|repo| repo.write("core/NOTES.md", "notes\n")), none);
+        assert_eq!(run_watched_after(|repo| repo.write("README.md", "readme\n")), none);
+        assert_eq!(run_watched_after(|repo| repo.write(".github/ci.yml", "on: push\n")), none);
+        assert_eq!(run_watched_after(|repo| repo.write("core/src/unused.rs", "\n")), none);
+    }
+
+    #[test]
+    fn files_that_configure_the_build_still_rerun_everything() {
+        assert_eq!(run_watched_after(|repo| repo.write("rust-toolchain.toml", "\n")), ALL);
+        assert_eq!(run_watched_after(|repo| repo.write(".cargo/config.toml", "\n")), ALL);
+    }
+
+    #[test]
+    fn inputs_still_count_when_tests_are_watched() {
+        let changed =
+            run_watched_after(|repo| repo.write("core/src/lib.rs", "pub fn changed() {}\n"));
+        assert_eq!(changed, ["app", "app::api", "core"]);
+        let changed = run_watched_after(|repo| repo.write("app/tests/common/mod.rs", "\n"));
+        assert_eq!(changed, ["app::api"]);
+    }
+
+    #[test]
+    fn a_build_script_that_appears_reruns_its_package_and_dependents() {
+        let repo = workspace();
+        let db = Db::in_memory().unwrap();
+        let mut passed = passing(&ALL);
+        for inputs in passed.values_mut() {
+            inputs.insert(READ.to_string(), group(&[]));
+            if let Some(package) = inputs.get_mut("package:core") {
+                package.insert("core/build.rs".to_string());
+            }
+        }
+        assert!(plan(&repo, &db).record(&db, &passed).unwrap());
+        repo.write("core/build.rs", "fn main() {}\n");
+        assert_eq!(run(&plan(&repo, &db)), ["app", "app::api", "core"]);
     }
 
     #[test]

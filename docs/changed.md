@@ -87,7 +87,8 @@ kept in groups:
 - `package:<package>`: for its package and each one it depends on, the
   `Cargo.toml`, the build script's sources and what the build script names
   with `rerun-if-changed`. A build script that names nothing depends on
-  the whole directory of its package.
+  the whole directory of its package. `build.rs` is an input also when it
+  is not there, as cargo picks it up when it appears.
 
 - `read`: the files its tests used at run time, see below.
 
@@ -126,14 +127,23 @@ working tree. The inputs are those of the baseline. A target is tested if:
 
 - A changed file is one of its inputs, or is below a directory that is.
 - A variable among its inputs has another value now.
-- A changed file is not an input of any target, and is in the directory of
-  its package or of one it depends on. This covers new files. A file that
-  only tests used counts as no input here for a target without `read`
-  inputs: its tests may have used it too.
 - A changed file stands for everything: the workspace's `Cargo.toml`,
   `Cargo.lock`, `rust-toolchain`, `rust-toolchain.toml` and
-  `.cargo/config.toml`, also in directories above the workspace, and every
-  file that is in no package and not a known input.
+  `.cargo/config.toml`, also in directories above the workspace.
+
+A changed file that is no input of a target does not rerun it. This is
+what cargo does for the build: it only compiles again when one of these
+inputs changed, so the test binary is the same. And what the tests use
+beyond the binary is in the `read` inputs. So a change to a `README.md`,
+to a CI file or to another package's fixtures reruns nothing.
+
+A target without `read` inputs is treated with more care, as its tests
+may use any file. For such a target:
+
+- A changed file that nothing is built from reruns it, if the file is in
+  the directory of its package or of one it depends on.
+- A changed file that nothing is built from and that is in no package
+  reruns it.
 
 So a change to `tests/api.rs`, or to a file it includes with `mod`, reruns
 `app::api` alone. A change to the library of `app` reruns all targets of
@@ -168,6 +178,8 @@ like any other if they did not change.
   the repository through a symbolic link.
 - A target without `read` inputs is not rerun when a file changes that its
   tests read from a package it does not depend on.
+- A procedural macro that reads a file without telling the compiler is
+  not seen, as it is not by cargo.
 - A test that is `#[ignore]`d is not run, so what it would use is unknown.
 - Which crates a target really uses is not known: a change to a
   dependency of its package reruns it either way.

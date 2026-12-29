@@ -281,8 +281,11 @@ impl Units {
     fn package(&self, workspace: &Workspace, name: &str) -> BTreeSet<String> {
         let mut inputs = BTreeSet::new();
         if let Some(package) = workspace.packages.get(name) {
-            let manifest = Path::new(&package.dir).join("Cargo.toml");
-            inputs.extend(manifest.to_str().map(String::from));
+            // Also a build script that is not there yet: cargo finds one
+            // of this name by itself.
+            for file in ["Cargo.toml", "build.rs"] {
+                inputs.extend(Path::new(&package.dir).join(file).to_str().map(String::from));
+            }
         }
         let script =
             self.units.keys().find(|(package, kind, ..)| package == name && kind == "build");
