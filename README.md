@@ -2,6 +2,8 @@
 
 Run cargo tests, smartly. Smartest tries to make your tests go *brrr*.
 
+> This is a prototype. It runs on Linux only for now.
+
 ## Features
 
 - Smart scheduler that measures how much CPU time and RAM your tests need, and
@@ -9,13 +11,109 @@ Run cargo tests, smartly. Smartest tries to make your tests go *brrr*.
 - Skip tests that don't need to be rerun. Smartest figures out what code
   changed relative to a previous test run, and only reruns those tests that
   actually need to be rerun.
-- Keeps track of test runs. Allows you to query them to figure out which tests
-  are flakey, how memory usage and CPU time evolves over time.
+- Tells you how long a run will take, before it starts and while it runs.
+- Keeps track of test runs: how long each test took, and how much CPU time and
+  memory it used.
+- Retries failed tests, and reports those that pass on a second attempt as
+  flaky.
 - Simple interface.
+
+## Install
+
+    cargo install cargo-smartest
+
+Smartest needs Linux. Recording which files your tests use needs glibc on
+x86_64 or aarch64. Elsewhere it still runs, but reruns tests more often.
+
+## Usage
+
+Run the tests of a workspace:
+
+    cargo smartest
+
+The first run tests everything and takes measurements. Later runs use them
+for scheduling, and skip what did not change:
+
+    $ cargo smartest
+    Nothing to test: 3 targets unchanged since the last run
+
+Edit a file, and only the test targets that are built from it or read it are
+tested again.
+
+| Command | What it does |
+|---|---|
+| `cargo smartest` | Test what changed since it last passed |
+| `cargo smartest parser` | Run the tests with `parser` in their name |
+| `cargo smartest -p core` | Test one package |
+| `cargo smartest --force-all` | Test everything |
+| `cargo smartest explain core` | Say why a target is tested or skipped |
+| `cargo smartest cache clear-tests` | Forget what passed |
+| `cargo smartest cache clear-timing` | Forget the measurements |
+
+`cargo smartest --help` lists all options, such as `--jobs`, `--mem-mb`,
+`--timeout` and `--retries`.
+
+A run exits with 0 if all tests passed, and with 100 if a test failed.
 
 ## How does it work?
 
-todo
+Smartest asks cargo to build the test binaries, lists the tests in each, and
+runs every test in a process of its own. The [spec](spec/README.md) has the
+details.
+
+### Scheduling
+
+Smartest measures the run time, CPU time and peak memory of every test, and
+keeps them in a database in `~/.local/state/smartest`. For the next run it
+knows what each test costs:
+
+- A test that mostly waits takes a fraction of a core, so many run at once.
+- A test that uses several threads takes several cores.
+- Tests run together only as long as their memory fits.
+- Long tests start first.
+
+It predicts the run time by simulating the schedule.
+
+### Skipping
+
+When all tests of a target pass, smartest stores the state of the repository
+as a git tree hash, together with the inputs of the target:
+
+- The source files it was built from, as rustc reports them. This covers
+  `include_str!`, build scripts and the libraries of the workspace that it
+  depends on.
+- The files its tests opened, listed or looked for while they ran. These are
+  recorded by a small library that is loaded into each test.
+- The environment variables it was compiled with.
+- The versions and features of the external crates it uses.
+
+On the next run, smartest looks for the nearest state in the git history that
+the target passed on, and compares. A target is tested if one of its inputs
+changed, if it failed last time, or if it has not passed before. A change to
+a README or a CI file reruns nothing.
+
+### Environment
+
+Tests get a fixed set of environment variables and not all of yours, so that
+a result does not depend on a variable smartest does not know of. To pass
+more, add a `smartest.toml` to the workspace:
+
+    [env]
+    pass = ["SSH_AUTH_SOCK"]
+    hash = ["DATABASE_URL"]
+
+Variables in `pass` reach the tests. Those in `hash` reach them as well, and a
+change to their value reruns everything.
+
+### Limits
+
+- Doctests are not run.
+- What a test gets from the network or from a service is not seen.
+- Files that git ignores are not seen, also when tests read them.
+- Programs that are linked statically, such as Go programs, are not recorded
+  when a test starts them.
+
+If in doubt, `--force-all` tests everything.
 
 ## Related
 
