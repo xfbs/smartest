@@ -3,6 +3,12 @@ name = "cargo-smartest"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+description = "Test runner that schedules tests by what they cost and skips those whose inputs did not change"
+repository = "https://github.com/xfbs/smartest"
+readme = "README.md"
+keywords = ["cargo", "test", "runner", "subcommand"]
+categories = ["development-tools::cargo-plugins", "development-tools::testing"]
+exclude = ["PLAN.md"]
 
 [dependencies]
 anyhow = "1.0.105"
