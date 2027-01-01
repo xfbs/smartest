@@ -10,6 +10,44 @@ inputs have not changed since.
 
 `explain` takes the name of a target, or of a package for all its targets.
 
+## Goal
+
+    If `cargo test` passes, `cargo smartest` passes.
+    If `cargo test` fails, `cargo smartest` fails.
+
+smartest does the least work that settles which of the two it is. It is held
+to this in two steps:
+
+1. A run that tests everything gives the verdict of `cargo test`. What differs
+   is in [running.md](running.md): one process per test, a filtered
+   environment, no doctests.
+2. A run that skips gives the verdict of a run that tests everything, on the
+   same state.
+
+This file is about the second step. To skip a target is to claim that its
+tests would pass if they ran now. Where smartest cannot back that claim, it
+tests. Testing too much costs time. Skipping wrongly breaks the goal. So
+every rule here errs towards testing.
+
+## Assumptions
+
+The claim rests on these. Where one does not hold, a skip can be wrong.
+
+- **Tests are repeatable.** The same inputs give the same result. A flaky test
+  breaks this. Retries catch some.
+- **The inputs are known.** What a test does follows from its binary, from the
+  files it uses while it runs, and from its environment variables. The binary
+  follows from its sources, the toolchain, the profile, the packages it is
+  built with and the variables read when compiling.
+- **File use can be seen.** Tests and the programs they start reach files
+  through libc, see [tracing.md](tracing.md). A target where that is not so is
+  treated with more care, see rules 6 and 7 below.
+- **Nothing else matters.** Not covered: the network, the clock, randomness,
+  services, programs installed on the machine, and files outside the
+  repository.
+- **Files hold still during a run.** For files in the tree this is checked,
+  and nothing is remembered if it fails. For files beside the tree it is not.
+
 ## Results
 
 A result says that a target passed or failed on a tree. Its key is
@@ -30,8 +68,9 @@ All but `tree` and the test target are the context. A result only counts for a
 run in the same context. The time of a result is stored, but nothing depends on
 it.
 
-A pass is stored with the inputs of the target, see below. For a target and a
-tree there is one result: a new one replaces the old.
+A pass is stored with the inputs of the target, and with a hash for each input
+that is beside the tree, see below. For a target and a tree there is one
+result: a new one replaces the old.
 
 ## The tree hash
 
@@ -45,23 +84,45 @@ So a state that was tested before it was committed is still tested after the
 commit, and after an amend or a rebase that leaves the content alone.
 
 - Dirty files are hashed as they are on disk, without git's filters.
-- Submodules count as the commit that `HEAD` records for them.
-- Nested repositories are left out.
+- A submodule counts as the commit that `HEAD` records for it, whatever is
+  checked out. The files in it are beside the tree.
+- Nested repositories are left out. Their files are beside the tree.
 
-## The nearest result
+## Where a file is
 
-For each target, smartest looks for the nearest tree that has a result for it:
+- **In the tree**: git tracks it, or would if it were added. The tree hash
+  covers its content. Two trees are compared without reading a file.
+- **Beside the tree**: in the directory of the repository, but not in the
+  tree. That is a file that git ignores, a file in a submodule, or a file in a
+  nested repository. The tree says nothing about its content, so an input
+  there is stored with a hash:
+  - a file: the hash of its content, following symbolic links,
+  - a directory: the hash of the names in it,
+  - nothing there: a mark that says so.
+- **In the build directory** (`target`): never an input. What is there is
+  built from inputs.
+- **Outside the repository**: never an input, for now.
 
-1. The working tree as it is.
-2. Then the commits from `HEAD` backwards, newest first, up to 10,000.
+## The decision
 
-What it finds decides:
+For each target of the run, in this order. The first step that applies
+decides.
 
-- **No result**: the target is tested.
-- **A failure**: the target is tested, whatever changed. It has not passed
-  since.
-- **A pass**: that tree is the baseline. The target is tested if one of its
-  inputs changed since, see below. Otherwise it is skipped.
+1. **Nothing is skipped in this run** (see below): test.
+2. Find the nearest tree that has a result for the target in this context:
+   the working tree as it is, then the commits from `HEAD` backwards, newest
+   first, up to 10,000.
+3. **No result**: test.
+4. **The result is a failure**: test, whatever changed. The target has not
+   passed since.
+5. **The result is a pass**: its tree is the baseline, and its inputs are the
+   ones that count, not those of the current build. Apply the rules of "What
+   reruns a target". If one applies: test.
+6. Otherwise: skip.
+
+The baseline can be the working tree itself. Then no file in the tree changed,
+but the rules on variables, on the lock and on files beside the tree still
+apply.
 
 Targets can have different baselines, for example after a run with `-p`.
 
@@ -100,7 +161,9 @@ Environment variables are inputs too, with their value: those read with `env!`
 or `option_env!`, and those of `rerun-if-env-changed`. Variables that cargo
 sets itself are left out.
 
-An input that ends in `/` is a directory and stands for everything below.
+An input in the tree that ends in `/` is a directory and stands for everything
+below. Beside the tree, a directory stands for the names in it, and the files
+that are used below it are inputs of their own.
 
 A package counts as a dependency of a target if the target's package depends on
 it by path: directly with any kind of dependency, or through others without
@@ -112,15 +175,21 @@ The changed files are those that differ between the baseline tree and the
 working tree. A target with a baseline is tested if:
 
 1. A changed file is one of its inputs.
-2. A variable among its inputs has another value now.
-3. Its `lock` input differs from what cargo resolves now. So a change to
+2. An input beside the tree has another hash now than the one stored with the
+   baseline. That covers a file that is gone and one that has appeared.
+3. A variable among its inputs has another value now.
+4. Its `lock` input differs from what cargo resolves now. So a change to
    `Cargo.lock` reruns the targets of the packages whose dependencies it
    changes, and nothing else. A target without a `lock` input, as cargo gave no
    resolution, is rerun by any change to `Cargo.lock`.
-4. A changed file stands for everything: the workspace's `Cargo.toml`,
+5. A changed file stands for everything: the workspace's `Cargo.toml`,
    `smartest.toml` or `.config/smartest.toml`, and `rust-toolchain`,
    `rust-toolchain.toml`, `.cargo/config` or `.cargo/config.toml` in the
    directory of the workspace or one above it.
+
+A change to the commit of a submodule is a changed file at the path of the
+submodule. It is no input of a target with `read` inputs: the files that the
+target uses in the submodule are, by rule 2.
 
 A changed file that is no input of a target does not rerun it. cargo compiles
 again only when one of these inputs changed, so the test binary is the same,
@@ -129,22 +198,22 @@ and what the tests use beyond the binary is in `read`.
 A target without `read` inputs is treated with more care, as its tests may use
 any file. For such a target, also:
 
-5. A changed file that nothing is built from reruns it, if the file is in the
+6. A changed file that nothing is built from reruns it, if the file is in the
    directory of its package or of one it depends on. A file belongs to the
    package with the closest directory above it.
-6. A changed file that nothing is built from and that is in no package reruns
-   it.
+7. A changed file that nothing is built from and that is in no package reruns
+   it. The path of a submodule is such a file when its commit changes.
 
 ## What a run remembers
 
 **Passes.** A target passed if all its tests ran and none failed. That takes a
 complete run: no test filter, no `--ignored`, not interrupted.  The pass is
 stored for the tree the run started on, with the inputs of this build and the
-files its tests used. Nothing is stored if the tree changed while the run was
+files its tests used. The inputs beside the tree are hashed when the run ends. Nothing is stored if the tree changed while the run was
 going.
 
 **Skipped targets.** A skipped target is stored as passed on the current tree,
-with the inputs of its baseline. So the baseline moves forward.  This too is
+with the inputs and hashes of its baseline. So the baseline moves forward.  This too is
 left out if the tree changed during the run.
 
 **Failures.** A target failed if one of its tests failed after its retries.
@@ -190,8 +259,12 @@ other.
 
 ## Limits
 
-- Files that git ignores are invisible, also when tests read them.
-- Packages that are used by path from outside the repository are invisible.
+- Files outside the repository are invisible, also packages that are used by
+  path from there.
+- A test that reads a file beside the tree that it wrote itself, with content
+  that differs from run to run, is tested every time.
+- An input beside the tree that changes after a test used it and before the
+  run ends is stored with its new hash.
 - Which crates a target really uses is not known: a change to a dependency of
   its package reruns it either way.
 - A procedural macro that reads a file without telling the compiler is not

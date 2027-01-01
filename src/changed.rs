@@ -67,6 +67,8 @@ pub struct Plan {
     carried: BTreeMap<String, String>,
     workspace: Workspace,
     roots: Roots,
+    /// The build directory as a path in the repository, if it is in it.
+    build: Option<String>,
 }
 
 /// The hash of the working tree of `repo`.
@@ -152,6 +154,11 @@ impl Plan {
         let context = context::current(&manifest, profile, &config.env)?;
         let repo_root = tree::root(&repo)?.canonicalize()?;
         let workspace = Workspace::from_metadata(metadata, &repo_root)?;
+        let build = metadata["target_directory"]
+            .as_str()
+            .and_then(|dir| Path::new(dir).canonicalize().ok())
+            .and_then(|dir| Some(dir.strip_prefix(&repo_root).ok()?.to_str()?.to_string()))
+            .filter(|dir| !dir.is_empty());
         let roots = Roots { workspace: root.canonicalize()?, repo: repo_root };
 
         let members = workspace.members();
@@ -222,6 +229,7 @@ impl Plan {
         let (mut run, mut skipped) = (BTreeMap::new(), BTreeMap::new());
         let (mut details, mut carried) = (BTreeMap::new(), BTreeMap::new());
         let mut unchanged = BTreeMap::new();
+        let mut digests = BTreeMap::new();
         for (target, package) in &packages {
             if let Some(baseline) = baselines.get(target).filter(|b| failed_on(target, b)) {
                 // It has not passed since: what changed does not matter.
@@ -294,6 +302,11 @@ impl Plan {
                 for name in inputs::changed_env(files) {
                     detail.changes.push((format!("env {name}"), group.clone()));
                 }
+                // What is beside the tree is not in any tree that could
+                // be compared, so it is looked at as it is now.
+                for path in inputs::changed_hashed(files, &roots.repo, &mut digests) {
+                    detail.changes.push((path, group.clone()));
+                }
             }
             if let Some(file) = everything {
                 detail.changes = vec![(file.clone(), String::new())];
@@ -319,6 +332,7 @@ impl Plan {
             carried,
             workspace,
             roots,
+            build,
         })
     }
 
@@ -354,8 +368,6 @@ impl Plan {
         passed: &mut BTreeMap<String, Inputs>,
         traces: &BTreeMap<String, Vec<PathBuf>>,
     ) -> Result<()> {
-        let dir = self.manifest.parent().context("the manifest is in no directory")?;
-        let repo = tree::open(dir)?;
         for (target, inputs) in passed {
             let Some(files) = traces.get(target) else { continue };
             let texts: Vec<String> =
@@ -367,7 +379,7 @@ impl Plan {
                 continue;
             }
             let paths = texts.iter().flat_map(|text| trace::parse(text, &self.roots)).collect();
-            inputs.insert(READ.to_string(), trace::minimal(trace::visible(&repo, paths)?));
+            inputs.insert(READ.to_string(), paths);
         }
         Ok(())
     }
@@ -395,14 +407,18 @@ impl Plan {
     /// more: there is no telling what the tests ran on.
     pub fn record(&self, db: &Db, passed: &BTreeMap<String, Inputs>) -> Result<bool> {
         let dir = self.manifest.parent().context("the manifest is in no directory")?;
-        let (worktree, ..) = tree_hash(&tree::open(dir)?)?;
+        let repo = tree::open(dir)?;
+        let (worktree, ..) = tree_hash(&repo)?;
         if worktree != self.tree {
             return Ok(false);
         }
         let tree = self.tree.to_string();
         for (target, inputs) in passed {
             if !self.skipped.contains_key(target) {
-                db.record_tested(&self.context, &tree, target, &store(db, inputs)?)?;
+                // Now, at the end of the run, what is beside the tree is
+                // looked at and stored with what is there.
+                let inputs = trace::settle(&repo, self.build.as_deref(), inputs.clone())?;
+                db.record_tested(&self.context, &tree, target, &store(db, &inputs)?)?;
             }
         }
         for (target, stored) in &self.carried {
@@ -898,6 +914,58 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_file_beside_the_tree_reruns_the_targets_that_used_it() {
+        let repo = workspace();
+        let db = Db::in_memory().unwrap();
+        // A file that git ignores, and a submodule that is not checked out.
+        repo.write(".gitignore", "*.cfg\n");
+        repo.write("app/local.cfg", "one\n");
+        repo.commit();
+        let commit = repo.git(&["rev-parse", "HEAD"]);
+        repo.git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{},chips", commit.trim()),
+        ]);
+        repo.git(&["commit", "-q", "-m", "chips"]);
+        let mut passed = passing(&ALL);
+        for (target, inputs) in &mut passed {
+            let read: &[&str] = if target == "app::api" {
+                &["app/local.cfg", "chips/rp.svd", "chips/"]
+            } else {
+                &[]
+            };
+            inputs.insert(READ.to_string(), group(read));
+        }
+        assert!(plan(&repo, &db).record(&db, &passed).unwrap());
+        let none: [&str; 0] = [];
+        assert_eq!(run(&plan(&repo, &db)), none);
+        // The tree is the same through all of this.
+        repo.write("app/local.cfg", "two\n");
+        let changed = plan(&repo, &db);
+        assert_eq!(run(&changed), ["app::api"]);
+        assert_eq!(
+            changed.details["app::api"].changes,
+            [("app/local.cfg".to_string(), READ.to_string())]
+        );
+        repo.write("app/local.cfg", "one\n");
+        assert_eq!(run(&plan(&repo, &db)), none);
+        // The file in the submodule appears, as when it is checked out.
+        repo.write("chips/rp.svd", "<device/>\n");
+        let changed = plan(&repo, &db);
+        assert_eq!(run(&changed), ["app::api"]);
+        let paths: Vec<&str> =
+            changed.details["app::api"].changes.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, ["chips/", "chips/rp.svd"]);
+        // It passes with the file, and is skipped until the file is gone.
+        assert!(plan(&repo, &db).record(&db, &passed).unwrap());
+        assert_eq!(run(&plan(&repo, &db)), none);
+        std::fs::remove_file(repo.0.join("chips/rp.svd")).unwrap();
+        assert_eq!(run(&plan(&repo, &db)), ["app::api"]);
+    }
+
     /// What runs after `edit`, starting from a state where everything
     /// passed with its tests watched.
     fn run_watched_after(edit: impl FnOnce(&Repo)) -> Vec<String> {
@@ -1197,7 +1265,9 @@ mod tests {
         ]);
         let mut passed = passing(&ALL);
         plan.add_reads(&mut passed, &traces).unwrap();
-        assert_eq!(passed["app::api"][READ], group(&["app/tests/data/", "core/missing.txt"]));
+        let git = tree::open(&repo.0).unwrap();
+        let settled = trace::settle(&git, Some("target"), passed["app::api"].clone()).unwrap();
+        assert_eq!(settled[READ], group(&["app/tests/data/", "core/missing.txt"]));
         assert_eq!(passed["core"][READ], group(&[]));
         assert!(!passed["app"].contains_key(READ));
         assert!(!passed["util"].contains_key(READ));

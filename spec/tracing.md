@@ -37,9 +37,11 @@ When all tests of a target pass in a complete run:
    before a retry passed.
 2. Paths are made relative to the root of the repository. `.` and `..` are
    resolved by name. Symbolic links are not followed.
-3. Paths that git ignores are dropped, and those in `.git`.
-4. A listed directory stands for everything below it. Paths that it covers are
-   dropped.
+3. Paths in `.git` and in the build directory are dropped.
+4. In the tree, a listed directory stands for everything below it, and paths
+   that it covers are dropped. Beside the tree, a listed directory stands for
+   the names in it, and the paths below it are kept. See
+   [selection.md](selection.md) for the two.
 
 The result is stored as the `read` inputs of the target.
 

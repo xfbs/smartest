@@ -83,7 +83,9 @@ as a git tree hash, together with the inputs of the target:
   `include_str!`, build scripts and the libraries of the workspace that it
   depends on.
 - The files its tests opened, listed or looked for while they ran. These are
-  recorded by a small library that is loaded into each test.
+  recorded by a small library that is loaded into each test. A file that is
+  not part of the git tree, as git ignores it or it is in a submodule, is
+  stored with a hash of its content.
 - The environment variables it was compiled with.
 - The versions and features of the external crates it uses.
 
@@ -109,7 +111,7 @@ change to their value reruns everything.
 
 - Doctests are not run.
 - What a test gets from the network or from a service is not seen.
-- Files that git ignores are not seen, also when tests read them.
+- Files outside the repository are not seen.
 - Programs that are linked statically, such as Go programs, are not recorded
   when a test starts them.
 

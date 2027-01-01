@@ -9,6 +9,10 @@
 //! directory ending in `/` for everything below it, or `env:NAME=value`
 //! for an environment variable that was read at compile time (`env:NAME`
 //! if it was not set).
+//!
+//! The tree hash covers the content of a file that git tracks or would
+//! track. An input that is in the repository but not in the tree is
+//! stored as `hashed:<digest>:<path>`, with a digest of what is there.
 
 use crate::discover::{Artifact, Build, TestBinary};
 use crate::impact::Workspace;
@@ -379,6 +383,68 @@ pub fn is_input(inputs: &BTreeSet<String>, path: &str) -> bool {
             .any(|input| input.ends_with('/') && (input == "/" || path.starts_with(input.as_str())))
 }
 
+/// What marks an input that is stored with a digest.
+const HASHED: &str = "hashed:";
+
+/// What is at `path` below `root` right now, in a few characters. For a
+/// path that ends in `/`, the names in the directory. Otherwise the
+/// content of the file, following symbolic links. `none` if nothing is
+/// there, `dir` if a directory is where a file was asked for.
+pub fn digest(root: &Path, path: &str) -> String {
+    let full = root.join(path.trim_end_matches('/'));
+    let hash = |data: &[u8]| {
+        let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+        hasher.update(data);
+        hasher.try_finalize().map_or_else(|_| "unhashed".to_string(), |hash| hash.to_string())
+    };
+    if path.ends_with('/') {
+        let Ok(entries) = std::fs::read_dir(&full) else { return "none".to_string() };
+        let mut names: Vec<Vec<u8>> =
+            entries.flatten().map(|entry| entry.file_name().into_encoded_bytes()).collect();
+        names.sort();
+        return hash(&names.join(&0));
+    }
+    match std::fs::metadata(&full) {
+        Err(_) => "none".to_string(),
+        Ok(metadata) if metadata.is_dir() => "dir".to_string(),
+        Ok(_) => std::fs::read(&full).map_or_else(|_| "unreadable".to_string(), |data| hash(&data)),
+    }
+}
+
+/// `path` as an input that is stored with what is there now.
+pub fn hashed(root: &Path, path: &str) -> String {
+    format!("{HASHED}{}:{path}", digest(root, path))
+}
+
+/// The digest and path of an input that is stored with a digest.
+fn as_hashed(input: &str) -> Option<(&str, &str)> {
+    input.strip_prefix(HASHED)?.split_once(':')
+}
+
+/// Whether `input` is the path of something in the tree: not a variable,
+/// and not stored with a digest.
+pub fn in_tree(input: &str) -> bool {
+    !input.starts_with("env:") && !input.starts_with(HASHED)
+}
+
+/// The paths among `inputs` that are stored with a digest and have
+/// another one now. `digests` keeps what was looked up, by path.
+pub fn changed_hashed(
+    inputs: &BTreeSet<String>,
+    root: &Path,
+    digests: &mut BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut changed = Vec::new();
+    for (stored, path) in inputs.iter().filter_map(|input| as_hashed(input)) {
+        let now = digests.entry(path.to_string()).or_insert_with(|| digest(root, path));
+        if now != stored {
+            changed.push(path.to_string());
+        }
+    }
+    changed.sort();
+    changed
+}
+
 /// The variables among `inputs` that do not have the value any more that
 /// they had at compile time, by name.
 pub fn changed_env(inputs: &BTreeSet<String>) -> Vec<String> {
@@ -559,6 +625,32 @@ some other line
         assert!(!is_input(&inputs, "app/src/other.rs"));
         assert!(is_input(&set(&["/"]), "anything/at/all"));
         assert!(!is_input(&set(&[]), "anything"));
+    }
+
+    #[test]
+    fn hashed_inputs_change_with_what_is_there() {
+        let dir = std::env::temp_dir().join(format!("smartest-hashed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        std::fs::write(dir.join("data/a.txt"), "one").unwrap();
+        let inputs: BTreeSet<String> = ["data/a.txt", "data/", "data", "missing.txt"]
+            .iter()
+            .map(|path| hashed(&dir, path))
+            .chain(["src/lib.rs".to_string(), "env:NAME=value".to_string()])
+            .collect();
+        assert!(inputs.contains("hashed:none:missing.txt") && inputs.contains("hashed:dir:data"));
+        let changed = |inputs| changed_hashed(inputs, &dir, &mut BTreeMap::new());
+        assert_eq!(changed(&inputs), Vec::<String>::new());
+        // Other content, a file that appears, and another name in a directory.
+        std::fs::write(dir.join("data/a.txt"), "two").unwrap();
+        assert_eq!(changed(&inputs), ["data/a.txt"]);
+        std::fs::write(dir.join("missing.txt"), "").unwrap();
+        std::fs::write(dir.join("data/b.txt"), "").unwrap();
+        assert_eq!(changed(&inputs), ["data/", "data/a.txt", "missing.txt"]);
+        // A file that is gone.
+        std::fs::remove_dir_all(dir.join("data")).unwrap();
+        assert_eq!(changed(&inputs), ["data", "data/", "data/a.txt", "missing.txt"]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

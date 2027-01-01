@@ -3,7 +3,8 @@
 //! `preload/lib.rs`. They are inputs of the test's target, like the files
 //! it is built from.
 
-use crate::inputs::{Roots, normalize};
+use crate::changed::READ;
+use crate::inputs::{Inputs, LOCK, Roots, hashed, in_tree, normalize};
 use anyhow::{Context as _, Result};
 use gix::bstr::BStr;
 use gix::index::entry::Mode;
@@ -81,12 +82,21 @@ pub fn parse(text: &str, roots: &Roots) -> BTreeSet<String> {
     paths
 }
 
-/// `paths` without those that git does not look at: what it ignores, and
-/// its own directory. Such a file never shows up as changed.
-pub fn visible(repo: &gix::Repository, paths: BTreeSet<String>) -> Result<BTreeSet<String>> {
+/// Sort out where each path among `inputs` is, and store it accordingly:
+///
+/// - In the tree, as git tracks it or would: kept as it is. The tree hash
+///   covers it.
+/// - Beside the tree, as git ignores it or it is in a submodule or a
+///   nested repository: stored with a digest of what is there now.
+/// - In git's own directory or in the build directory `build`: dropped.
+///
+/// Among the files that tests used, those that a listed directory in the
+/// tree stands for are dropped as well.
+pub fn settle(repo: &gix::Repository, build: Option<&str>, inputs: Inputs) -> Result<Inputs> {
     let index = repo.index_or_empty()?;
     let source = gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped;
     let mut stack = repo.excludes(&index, None, source)?;
+    let workdir = repo.workdir().context("the repository has no working tree")?.to_path_buf();
     // An ignored directory hides all that is in it, so every directory on
     // the way is asked about, once.
     let mut ignored: HashMap<(String, bool), bool> = HashMap::new();
@@ -100,30 +110,70 @@ pub fn visible(repo: &gix::Repository, paths: BTreeSet<String>) -> Result<BTreeS
         ignored.insert(key, excluded);
         Ok(excluded)
     };
-    let workdir = repo.workdir().context("the repository has no working tree")?;
-    let mut kept = BTreeSet::new();
-    'paths: for path in paths {
+    // A submodule, checked out or not, or a repository of its own.
+    let mut repositories: HashMap<String, bool> = HashMap::new();
+    let mut repository = |path: &str| -> bool {
+        *repositories.entry(path.to_string()).or_insert_with(|| {
+            index.entry_by_path(BStr::new(path)).is_some_and(|entry| entry.mode == Mode::COMMIT)
+                || workdir.join(path).join(".git").exists()
+        })
+    };
+    // `Some(true)` for beside the tree, `Some(false)` for in it.
+    let mut beside = |path: &str| -> Result<Option<bool>> {
         let directory = path.ends_with('/');
         let plain = path.trim_end_matches('/');
-        if plain == ".git" || plain.starts_with(".git/") {
-            continue;
+        if plain.is_empty() {
+            return Ok(Some(false));
         }
-        for (end, _) in plain.match_indices('/') {
-            if hidden(&plain[..end], true)? {
-                continue 'paths;
+        let within = |dir: &str| {
+            plain == dir || plain.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
+        };
+        if plain.split('/').any(|part| part == ".git") || build.is_some_and(within) {
+            return Ok(None);
+        }
+        let parents = || plain.match_indices('/').map(|(end, _)| &plain[..end]);
+        if parents().chain([plain]).any(&mut repository) {
+            return Ok(Some(true));
+        }
+        for parent in parents() {
+            if hidden(parent, true)? {
+                return Ok(Some(true));
             }
         }
         // A directory that was only checked is recorded like a file.
         let directory = directory || workdir.join(plain).is_dir();
-        if plain.is_empty() || !hidden(plain, directory)? {
-            kept.insert(path);
+        Ok(Some(hidden(plain, directory)?))
+    };
+    let mut settled = Inputs::new();
+    for (group, paths) in inputs {
+        if group == LOCK {
+            settled.insert(group, paths);
+            continue;
         }
+        let mut tree = BTreeSet::new();
+        let mut others = BTreeSet::new();
+        for path in paths {
+            if !in_tree(&path) {
+                others.insert(path);
+                continue;
+            }
+            match beside(&path)? {
+                Some(true) => others.insert(hashed(&workdir, &path)),
+                Some(false) => tree.insert(path),
+                None => false,
+            };
+        }
+        if group == READ {
+            tree = minimal(tree);
+        }
+        tree.extend(others);
+        settled.insert(group, tree);
     }
-    Ok(kept)
+    Ok(settled)
 }
 
 /// `paths` without those that a listed directory among them stands for.
-pub fn minimal(paths: BTreeSet<String>) -> BTreeSet<String> {
+fn minimal(paths: BTreeSet<String>) -> BTreeSet<String> {
     let directories: Vec<&str> =
         paths.iter().map(String::as_str).filter(|path| path.ends_with('/')).collect();
     let covered = |path: &str| {
@@ -170,33 +220,64 @@ mod tests {
     }
 
     #[test]
-    fn visible_drops_what_git_ignores() {
+    fn settle_sorts_paths_by_where_they_are() {
         let repo = Repo::new();
-        repo.write(".gitignore", "target/\n*.tmp\n");
+        repo.write(
+            ".gitignore",
+            "target/
+*.tmp
+local/
+",
+        );
         repo.write("src/lib.rs", "");
+        repo.write("data/a.json", "");
         repo.write("target/debug/app", "");
-        repo.write("sub/.gitignore", "local/\n");
+        repo.write("notes.tmp", "notes");
+        repo.write("local/file", "file");
+        repo.write("nested/.git/HEAD", "");
+        repo.write("nested/file", "nested");
         repo.commit();
-        let paths = set(&[
+        // A submodule that is not checked out.
+        let commit = repo.git(&["rev-parse", "HEAD"]);
+        repo.git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{},vendor", commit.trim()),
+        ]);
+        let read = [
             "src/lib.rs",
             "src/missing.rs",
-            "src/",
-            "/",
+            "data/",
+            "data/a.json",
             "target/debug/app",
             "target/",
-            "target",
             "notes.tmp",
-            "sub/local/file",
-            "sub/kept",
+            "gone.tmp",
+            "local/file",
+            "local/",
+            "local",
+            "nested/file",
+            "vendor/chip.svd",
             ".git/HEAD",
-            ".git/",
-            ".gitignore",
+            "nested/.git/HEAD",
+        ];
+        let own = ["src/lib.rs", "target/debug/build/out/generated.rs", "env:NAME=value"];
+        let inputs = Inputs::from([
+            (READ.to_string(), set(&read)),
+            ("own".to_string(), set(&own)),
+            (LOCK.to_string(), set(&["0123"])),
         ]);
-        let repo = crate::tree::open(&repo.0).unwrap();
-        assert_eq!(
-            visible(&repo, paths).unwrap(),
-            set(&["src/lib.rs", "src/missing.rs", "src/", "/", "sub/kept", ".gitignore"])
-        );
+        let settled = settle(&crate::tree::open(&repo.0).unwrap(), Some("target"), inputs).unwrap();
+        let root = repo.0.as_path();
+        let mut expected = set(&["src/lib.rs", "src/missing.rs", "data/"]);
+        for path in ["notes.tmp", "local/file", "local/", "local", "nested/file"] {
+            expected.insert(hashed(root, path));
+        }
+        expected.extend(set(&["hashed:none:gone.tmp", "hashed:none:vendor/chip.svd"]));
+        assert_eq!(settled[READ], expected);
+        assert_eq!(settled["own"], set(&["src/lib.rs", "env:NAME=value"]));
+        assert_eq!(settled[LOCK], set(&["0123"]));
     }
 
     /// Run a program with the library loaded and return what it recorded.
