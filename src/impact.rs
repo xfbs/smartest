@@ -1,5 +1,6 @@
 //! From changed files to the packages that have to be tested again.
 
+use crate::features::Flags;
 use anyhow::{Context as _, Result, bail};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -293,13 +294,14 @@ pub fn workspace_dir(metadata: &Value) -> Result<&Path> {
 
 /// The output of `cargo metadata` for the workspace of `manifest`, or of
 /// the current directory, with all packages it depends on.
-pub fn metadata(manifest: Option<&Path>) -> Result<Value> {
+pub fn metadata(manifest: Option<&Path>, flags: &Flags) -> Result<Value> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut command = Command::new(cargo);
     command.args(["metadata", "--format-version", "1"]);
     if let Some(manifest) = manifest {
         command.arg("--manifest-path").arg(manifest);
     }
+    flags.apply(&mut command);
     let output = command.stderr(Stdio::inherit()).output().context("running cargo metadata")?;
     if !output.status.success() {
         bail!("cargo metadata failed");
@@ -647,7 +649,7 @@ mod tests {
     #[test]
     fn workspace_of_this_repository() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let metadata = metadata(Some(&root.join("Cargo.toml"))).unwrap();
+        let metadata = metadata(Some(&root.join("Cargo.toml")), &Flags::default()).unwrap();
         let workspace = Workspace::from_metadata(&metadata, root).unwrap();
         assert_eq!(workspace.root, "");
         assert_eq!(workspace.members(), set(&["cargo-smartest"]));

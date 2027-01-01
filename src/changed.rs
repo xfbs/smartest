@@ -3,9 +3,10 @@
 //! See `spec/selection.md`.
 
 use crate::baseline::{self, Baseline};
-use crate::config::{self, Config};
+use crate::config::Config;
 use crate::db::{Context, Db};
 use crate::discover::Build;
+use crate::features::Flags;
 use crate::impact::Workspace;
 use crate::inputs::{self, Inputs, LOCK, Roots, Units};
 use crate::{context, impact, trace, tree};
@@ -128,15 +129,17 @@ fn load(
 impl Plan {
     /// Decide what to test in the workspace of `manifest`, or of the current
     /// directory. `selection` narrows it down to some packages, as `-p` does.
+    #[cfg(test)]
     pub fn new(
         manifest: Option<&Path>,
         profile: &str,
         selection: &[String],
         db: &Db,
     ) -> Result<Self> {
-        let metadata = impact::metadata(manifest)?;
-        let config = config::load(impact::workspace_dir(&metadata)?)?;
-        Self::with(&metadata, &config, profile, selection, db)
+        let flags = Flags::default();
+        let metadata = impact::metadata(manifest, &flags)?;
+        let config = crate::config::load(impact::workspace_dir(&metadata)?)?;
+        Self::with(&metadata, &config, profile, &flags, selection, db)
     }
 
     /// As `new`, with what `cargo metadata` said about the workspace and
@@ -145,13 +148,14 @@ impl Plan {
         metadata: &Value,
         config: &Config,
         profile: &str,
+        flags: &Flags,
         selection: &[String],
         db: &Db,
     ) -> Result<Self> {
         let root = impact::workspace_dir(metadata)?;
         let manifest = root.join("Cargo.toml");
         let repo = tree::open(root)?;
-        let context = context::current(&manifest, profile, &config.env)?;
+        let context = context::current(&manifest, profile, &config.env, &flags.key())?;
         let repo_root = tree::root(&repo)?.canonicalize()?;
         let workspace = Workspace::from_metadata(metadata, &repo_root)?;
         let roots = Roots { workspace: root.canonicalize()?, repo: repo_root };
@@ -856,6 +860,7 @@ mod tests {
             manifest_path: Some(&manifest),
             packages: &[],
             release: false,
+            flags: &Flags::default(),
         };
         let inputs = plan.inputs(&crate::discover::build(&opts).unwrap());
         assert_eq!(inputs.keys().map(String::as_str).collect::<Vec<_>>(), ALL);

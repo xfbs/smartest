@@ -46,6 +46,7 @@ tested again.
 | `cargo smartest parser` | Run the tests with `parser` in their name |
 | `cargo smartest -p core` | Test one package |
 | `cargo smartest --force-all` | Test everything |
+| `cargo smartest --all-features` | Test with other features, as for `cargo test` |
 | `cargo smartest explain core` | Say why a target is tested or skipped |
 | `cargo smartest cache clear-tests` | Forget what passed |
 | `cargo smartest cache clear-timing` | Forget the measurements |

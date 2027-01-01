@@ -53,7 +53,14 @@ goes on, but it skips nothing and remembers nothing.
 `-p` is no exception: it picks the tests to run, not the features to build
 with. That differs from `cargo test -p`.
 
-smartest has no options for features. Those of the manifests count.
+`--features` (`-F`), `--all-features` and `--no-default-features` are handed
+to cargo as they are, and mean what they mean for `cargo test --workspace`.
+They too apply to the whole workspace, whatever is tested. A feature that no
+package has ends the run with cargo's message.
+
+A run with such options is another context, see
+[selection.md](selection.md): its results stand apart from those of a run
+without, or with others. `explain` takes the same options.
 
 ## Which tests run
 

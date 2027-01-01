@@ -11,6 +11,61 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+/// The features to build with, as the options of cargo with these names.
+/// They apply to the whole workspace, whatever is tested.
+#[derive(clap::Args, Clone, Debug, Default)]
+pub struct Flags {
+    /// Features to turn on, as `name` or `package/name`, separated by
+    /// commas or spaces
+    #[arg(short = 'F', long, value_name = "FEATURES")]
+    pub features: Vec<String>,
+    /// Turn on all features of all packages
+    #[arg(long)]
+    pub all_features: bool,
+    /// Do not turn on the `default` feature
+    #[arg(long)]
+    pub no_default_features: bool,
+}
+
+impl Flags {
+    /// The features that were named, each once and in order.
+    fn names(&self) -> BTreeSet<&str> {
+        let parts = self.features.iter().flat_map(|list| list.split([',', ' ']));
+        parts.filter(|name| !name.is_empty()).collect()
+    }
+
+    /// Hand the options on to cargo.
+    pub fn apply(&self, cmd: &mut Command) {
+        let names: Vec<&str> = self.names().into_iter().collect();
+        if !names.is_empty() {
+            cmd.arg("--features").arg(names.join(","));
+        }
+        if self.all_features {
+            cmd.arg("--all-features");
+        }
+        if self.no_default_features {
+            cmd.arg("--no-default-features");
+        }
+    }
+
+    /// What tells these options from others, however they were written.
+    /// Empty without options.
+    pub fn key(&self) -> String {
+        let mut parts = Vec::new();
+        if self.all_features {
+            parts.push("all-features".to_string());
+        }
+        if self.no_default_features {
+            parts.push("no-default-features".to_string());
+        }
+        let names: Vec<&str> = self.names().into_iter().collect();
+        if !names.is_empty() && !self.all_features {
+            parts.push(format!("features {}", names.join(",")));
+        }
+        parts.join(" ")
+    }
+}
+
 /// Packages as `name vVERSION`, each with a list of features it is built
 /// with. A package can be built more than once, with different features.
 pub type Features = BTreeSet<(String, String)>;
@@ -33,7 +88,11 @@ pub fn parse(text: &str) -> Features {
 
 /// The features in a build of `packages` for testing, or of the whole
 /// workspace if there are none.
-pub fn resolve(manifest: Option<&Path>, packages: &BTreeSet<String>) -> Result<Features> {
+pub fn resolve(
+    manifest: Option<&Path>,
+    flags: &Flags,
+    packages: &BTreeSet<String>,
+) -> Result<Features> {
     let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     cmd.args(["tree", "--prefix", "none", "--format", "{p}|{f}", "--edges", "normal,build,dev"]);
     if let Some(manifest) = manifest {
@@ -45,6 +104,7 @@ pub fn resolve(manifest: Option<&Path>, packages: &BTreeSet<String>) -> Result<F
     for package in packages {
         cmd.arg("-p").arg(package);
     }
+    flags.apply(&mut cmd);
     let output = cmd.stderr(Stdio::null()).output().context("running cargo tree")?;
     if !output.status.success() {
         bail!("cargo tree failed");
@@ -159,6 +219,24 @@ mod tests {
 
     fn features(list: &[(&str, &str)]) -> Features {
         list.iter().map(|(package, features)| (package.to_string(), features.to_string())).collect()
+    }
+
+    #[test]
+    fn flags_are_told_apart_by_what_they_mean() {
+        let flags = |features: &[&str], all: bool, no_default: bool| Flags {
+            features: features.iter().map(|name| name.to_string()).collect(),
+            all_features: all,
+            no_default_features: no_default,
+        };
+        assert_eq!(Flags::default().key(), "");
+        assert_eq!(flags(&["b,a", "core/x a"], false, false).key(), "features a,b,core/x");
+        assert_eq!(flags(&["a"], false, true).key(), "no-default-features features a");
+        // With all features on, naming some adds nothing.
+        assert_eq!(flags(&["a"], true, false).key(), "all-features");
+        let mut cmd = Command::new("cargo");
+        flags(&["b,a", "c"], false, true).apply(&mut cmd);
+        let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        assert_eq!(args, ["--features", "a,b,c", "--no-default-features"]);
     }
 
     #[test]

@@ -39,6 +39,7 @@ pub struct CargoOpts<'a> {
     pub manifest_path: Option<&'a PathBuf>,
     pub packages: &'a [String],
     pub release: bool,
+    pub flags: &'a crate::features::Flags,
 }
 
 impl CargoOpts<'_> {
@@ -56,6 +57,7 @@ impl CargoOpts<'_> {
             if self.release {
                 cmd.arg("--release");
             }
+            self.flags.apply(cmd);
         }
     }
 }

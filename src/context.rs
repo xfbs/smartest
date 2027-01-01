@@ -215,7 +215,18 @@ pub fn cargoroot(repo: &gix::Repository, manifest: &Path) -> Result<String> {
 
 /// The context of a run in the cargo workspace with the root manifest
 /// `manifest`, with the environment of this process.
-pub fn current(manifest: &Path, profile: &str, env: &Env) -> Result<Context> {
+/// The hash of the environment for a build with options for features,
+/// given as `features::Flags::key`. Without options it stays as it is.
+fn with_features(env: String, features: &str) -> Result<String> {
+    if features.is_empty() {
+        return Ok(env);
+    }
+    let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+    hasher.update(format!("{env}\0{features}").as_bytes());
+    Ok(hasher.try_finalize()?.to_string())
+}
+
+pub fn current(manifest: &Path, profile: &str, env: &Env, features: &str) -> Result<Context> {
     let dir = manifest.parent().context("the manifest is in no directory")?;
     let repo = crate::tree::open(dir)?;
     let (toolchain, target) = toolchain(dir)?;
@@ -225,7 +236,7 @@ pub fn current(manifest: &Path, profile: &str, env: &Env) -> Result<Context> {
         profile: profile.to_string(),
         toolchain,
         target,
-        env: env.hash(std::env::vars_os())?,
+        env: with_features(env.hash(std::env::vars_os())?, features)?,
     })
 }
 
@@ -349,7 +360,11 @@ mod tests {
     #[test]
     fn context_of_this_repository() {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-        let context = current(&manifest, "debug", &Env::default()).unwrap();
+        let context = current(&manifest, "debug", &Env::default(), "").unwrap();
+        // Options for features give another context.
+        let loud = current(&manifest, "debug", &Env::default(), "features loud").unwrap();
+        assert_ne!(loud.env, context.env);
+        assert_eq!((&loud.gitroot, &loud.profile), (&context.gitroot, &context.profile));
         assert!(context.gitroot.ends_with(".git"), "{}", context.gitroot);
         assert_eq!(context.cargoroot, "Cargo.toml");
         assert_eq!(context.profile, "debug");

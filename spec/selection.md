@@ -63,8 +63,10 @@ A result says that a target passed or failed on a tree. Its key is
 - `toolchain`: version and commit of rustc.
 - `target`: the target triple. Always the host, for now.
 - `env`: a hash over the `hash` variables with their values, see
-  [environment.md](environment.md), and over the version of the rules in this
-  file. A change to the rules makes all older results void.
+  [environment.md](environment.md), over the version of the rules in this
+  file, and over the options for features, see [running.md](running.md). A
+  change to the rules makes all older results void. The order and spelling
+  of the features do not matter.
 - `tree`: the tree hash of the working tree.
 
 All but `tree` and the test target are the context. A result only counts for a

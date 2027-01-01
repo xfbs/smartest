@@ -126,6 +126,8 @@ struct ExplainArgs {
     manifest_path: Option<PathBuf>,
     #[arg(long)]
     release: bool,
+    #[command(flatten)]
+    flags: features::Flags,
 }
 
 #[derive(clap::Args)]
@@ -139,6 +141,8 @@ struct RunArgs {
     packages: Vec<String>,
     #[arg(long)]
     release: bool,
+    #[command(flatten)]
+    flags: features::Flags,
     /// Test everything. By default, the targets that did not change since
     /// their tests last passed are skipped, see spec/selection.md. A test
     /// filter, --ignored and --include-ignored turn the skipping off as well.
@@ -277,7 +281,9 @@ fn main() -> ExitCode {
 
 fn explain(args: &ExplainArgs) -> Result<u8> {
     let profile = if args.release { "release" } else { "dev" };
-    let plan = Plan::new(args.manifest_path.as_deref(), profile, &[], &Db::open()?)?;
+    let metadata = impact::metadata(args.manifest_path.as_deref(), &args.flags)?;
+    let config = config::load(impact::workspace_dir(&metadata)?)?;
+    let plan = Plan::with(&metadata, &config, profile, &args.flags, &[], &Db::open()?)?;
     println!("{}", plan.explain(&args.package)?);
     Ok(0)
 }
@@ -403,9 +409,9 @@ fn run(args: &RunArgs) -> Result<u8> {
     let manifest = args.manifest_path.as_deref();
     // What is wrong with the workspace or its config file is said now, not
     // after a build.
-    let metadata = impact::metadata(manifest)?;
+    let metadata = impact::metadata(manifest, &args.flags)?;
     let config = config::load(impact::workspace_dir(&metadata)?)?;
-    let mut plan = match Plan::with(&metadata, &config, profile, &args.packages, &db) {
+    let mut plan = match Plan::with(&metadata, &config, profile, &args.flags, &args.packages, &db) {
         Ok(plan) => Some(plan),
         Err(error) => {
             if skipping {
@@ -437,10 +443,11 @@ fn run(args: &RunArgs) -> Result<u8> {
     // more packages are built until it does.
     let mut wanted = None;
     if !packages.is_empty() {
-        let all = features::resolve(manifest, &BTreeSet::new());
+        let all = features::resolve(manifest, &args.flags, &BTreeSet::new());
         let widened = all.as_ref().map_err(|error| anyhow::anyhow!("{error:#}")).and_then(|all| {
             let selected: BTreeSet<String> = packages.iter().cloned().collect();
-            let resolve = |packages: &BTreeSet<String>| features::resolve(manifest, packages);
+            let resolve =
+                |packages: &BTreeSet<String>| features::resolve(manifest, &args.flags, packages);
             features::widen(all, &selected, &features::reach(&metadata), resolve)
         });
         match widened {
@@ -469,6 +476,7 @@ fn run(args: &RunArgs) -> Result<u8> {
         manifest_path: args.manifest_path.as_ref(),
         packages: &packages,
         release: args.release,
+        flags: &args.flags,
     };
     let build = discover::build(&opts)?;
     // What cargo says it built has the last word.

@@ -479,6 +479,28 @@ fn no_bug_escapes_the_selection() {
     assert_eq!(selected.failed, expected);
     assert_eq!(all.failed, expected);
 
+    // Options for features give another build. A run that skips has to
+    // find what a full run finds with them, also for one package.
+    demo.reset();
+    let loud: BTreeSet<String> = ["core tests::greets".to_string()].into();
+    for flags in
+        [&["--features", "core/loud"][..], &["--all-features"], &["-F", "core/loud", "-p", "core"]]
+    {
+        let (selected, all) = demo.compare("features", flags, &[]);
+        assert_eq!(all.failed, loud, "{flags:?}");
+        assert_eq!(selected.failed, loud, "{flags:?}");
+    }
+    let (selected, all) = demo.compare("features", &["--no-default-features"], &[]);
+    assert!(selected.failed.is_empty() && all.failed.is_empty());
+    // Their results stand apart from those without options.
+    let db = demo.baseline.with_file_name("apart.db");
+    std::fs::copy(&demo.baseline, &db).unwrap();
+    assert_eq!(demo.smartest(&db, &["--features", "core/loud"], &[]).failed, loud);
+    assert_eq!(demo.smartest(&db, &[], &[]).tested, Some(0));
+    let again = demo.smartest(&db, &["--features", "core/loud"], &[]);
+    assert_eq!(again.failed, loud);
+    assert!(again.skipped, "{}", again.summary);
+
     // Another checkout of the same commit shares the results, but not
     // the files beside the tree: nothing of them is there.
     demo.reset();
