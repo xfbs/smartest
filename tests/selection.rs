@@ -18,6 +18,10 @@ struct Demo {
 struct Run {
     failed: BTreeSet<String>,
     skipped: bool,
+    /// How many targets were tested, if the run said so.
+    tested: Option<usize>,
+    /// What the run said first: what it tests and why.
+    summary: String,
 }
 
 impl Demo {
@@ -37,7 +41,7 @@ impl Demo {
     fn git(&self, args: &[&str]) {
         let status = Command::new("git")
             .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
-            .args(["-c", "commit.gpgsign=false"])
+            .args(["-c", "commit.gpgsign=false", "-c", "protocol.file.allow=always"])
             .args(args)
             .current_dir(&self.dir)
             .status()
@@ -65,7 +69,16 @@ impl Demo {
             .map(|line| line.split_whitespace().skip(1).collect::<Vec<_>>().join(" "))
             .collect();
         assert_eq!(failed.is_empty(), code == Some(0), "{text}");
-        Run { failed, skipped: text.contains(" unchanged ") }
+        // "Testing 2 of 6 targets", or "Nothing to test".
+        let tested = text.lines().find_map(|line| {
+            if line.starts_with("Nothing to test") {
+                return Some(0);
+            }
+            line.strip_prefix("Testing ")?.split(' ').next()?.parse().ok()
+        });
+        let summary =
+            text.lines().find(|line| line.contains("est")).unwrap_or_default().to_string();
+        Run { failed, skipped: text.contains(" unchanged "), tested, summary }
     }
 
     /// A workspace with one input of every kind, where all tests pass.
@@ -74,10 +87,18 @@ impl Demo {
             .join(format!("selection-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let demo = Demo { baseline: dir.join("baseline.db"), dir: dir.join("demo") };
-        for (path, content) in FILES {
+        for (path, content) in FILES.iter().chain(IGNORED) {
             demo.write(path, content);
         }
         demo.git(&["init", "--quiet"]);
+        // A repository of its own, used as a submodule.
+        let chips = Demo { dir: dir.join("chips"), baseline: PathBuf::new() };
+        chips.write("rp.svd", "<device/>\n");
+        chips.write("unused.svd", "<device/>\n");
+        chips.git(&["init", "--quiet"]);
+        chips.git(&["add", "--all"]);
+        chips.git(&["commit", "--quiet", "--message", "chips"]);
+        demo.git(&["submodule", "--quiet", "add", "../chips", "chips"]);
         // Writes the lock file, which is part of the state.
         let locked = Command::new(env!("CARGO"))
             .args(["generate-lockfile", "--offline"])
@@ -87,6 +108,7 @@ impl Demo {
         assert!(locked.success());
         demo.git(&["add", "--all"]);
         demo.git(&["commit", "--quiet", "--message", "demo"]);
+        demo.git(&["tag", "demo"]);
         let first = demo.smartest(&demo.baseline, &[], &[]);
         assert!(first.failed.is_empty(), "the demo has to pass: {:?}", first.failed);
         let second = demo.smartest(&demo.baseline, &[], &[]);
@@ -98,30 +120,56 @@ impl Demo {
     /// changed, the failures of a run that tests everything, and whether
     /// the first one skipped something.
     fn mutate(&self, name: &str, bug: &dyn Fn(&Demo), env: &[(&str, &str)]) -> (Run, Run) {
-        self.git(&["checkout", "--quiet", "."]);
-        self.git(&["clean", "--quiet", "-fd"]);
+        self.reset();
         bug(self);
-        // Each bug starts from what the first commit left behind.
-        let db = self.dir.with_file_name(format!("{name}.db"));
+        self.compare(name, &[], env)
+    }
+
+    /// Put the workspace back to the first commit, with the files that
+    /// git does not track and the submodule as they were.
+    fn reset(&self) {
+        // Also what was staged or committed since.
+        self.git(&["reset", "--quiet", "--hard", "demo"]);
+        // Also what git ignores, but not what was built.
+        self.git(&["clean", "--quiet", "-fdx", "--exclude", "target"]);
+        for (path, content) in IGNORED {
+            self.write(path, content);
+        }
+        self.git(&["submodule", "--quiet", "update", "--init", "--force"]);
+        self.git(&["-C", "chips", "clean", "--quiet", "-fdx"]);
+    }
+
+    /// The failures of a run that tests what changed and of a run that
+    /// tests everything, both with `args` and both starting from what
+    /// the first commit left behind.
+    fn compare(&self, name: &str, args: &[&str], env: &[(&str, &str)]) -> (Run, Run) {
+        let db = self.baseline.with_file_name(format!("{name}.db"));
         std::fs::copy(&self.baseline, &db).unwrap();
-        let selected = self.smartest(&db, &[], env);
+        let selected = self.smartest(&db, args, env);
         std::fs::copy(&self.baseline, &db).unwrap();
-        let all = self.smartest(&db, &["--force-all"], env);
+        let all = self.smartest(&db, &[args, &["--force-all"]].concat(), env);
         (selected, all)
     }
 }
+
+/// Files that git ignores and tests use.
+const IGNORED: &[(&str, &str)] = &[
+    ("app/tests/data/settings.local", "fast\n"),
+    ("app/tests/cache/one", "1\n"),
+    ("notes.local", "\n"),
+];
 
 const FILES: &[(&str, &str)] = &[
     (
         "Cargo.toml",
         "[workspace]\nresolver = \"2\"\nmembers = [\"core\", \"app\", \"util\"]\n\n[profile.dev]\noverflow-checks = true\n",
     ),
-    (".gitignore", "target/\n"),
+    (".gitignore", "target/\n*.local\ncache/\n"),
     ("README.md", "A demo.\n"),
     // core: a library with a build script and an included file.
     (
         "core/Cargo.toml",
-        "[package]\nname = \"core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\ndefault = []\nloud = []\n\n[lints.rust]\nunexpected_cfgs = \"allow\"\n",
+        "[package]\nname = \"core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\ndefault = []\nloud = []\nstrict = []\n\n[lints.rust]\nunexpected_cfgs = \"allow\"\n",
     ),
     (
         "core/build.rs",
@@ -182,6 +230,13 @@ mod tests {
         assert_eq!((SCHEMA, MODE), ("v1", "default"));
     }
 
+    // Only `app` turns this on.
+    #[cfg(feature = "strict")]
+    #[test]
+    fn strict_limit() {
+        assert!(LIMIT <= 10);
+    }
+
     #[test]
     #[should_panic]
     fn overflow_is_checked() {
@@ -199,7 +254,7 @@ mod tests {
     // app: a library, a binary and integration tests.
     (
         "app/Cargo.toml",
-        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncore = { path = \"../core\" }\n\n[dev-dependencies]\nutil = { path = \"../util\" }\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncore = { path = \"../core\", features = [\"strict\"] }\n\n[dev-dependencies]\nutil = { path = \"../util\" }\n",
     ),
     (
         "app/src/lib.rs",
@@ -242,6 +297,26 @@ fn reads_a_file_of_another_package() {
 #[test]
 fn reads_a_file_of_no_package() {
     assert!(std::fs::read_to_string("../README.md").unwrap().contains("demo"));
+}
+
+#[test]
+fn reads_a_file_that_git_ignores() {
+    assert_eq!(std::fs::read_to_string("tests/data/settings.local").unwrap().trim(), "fast");
+}
+
+#[test]
+fn has_no_ignored_override() {
+    assert!(!std::path::Path::new("tests/data/override.local").exists());
+}
+
+#[test]
+fn counts_what_is_in_an_ignored_directory() {
+    assert_eq!(std::fs::read_dir("tests/cache").unwrap().count(), 1);
+}
+
+#[test]
+fn reads_a_file_of_a_submodule() {
+    assert_eq!(std::fs::read_to_string("../chips/rp.svd").unwrap(), "<device/>\n");
 }
 "#,
     ),
@@ -299,6 +374,73 @@ const BUGS: &[Bug] = &[
     ("new file in a listed directory", &|demo| demo.write("app/tests/cases/two.txt", "2\n"), &[]),
     ("file a test checks for", &|demo| demo.write("app/tests/data/override.txt", "\n"), &[]),
     ("file of no package", &|demo| demo.write("README.md", "Nothing.\n"), &[]),
+    // Files that are not in the tree: git ignores them.
+    ("ignored file", &|demo| demo.write("app/tests/data/settings.local", "slow\n"), &[]),
+    (
+        "ignored file, removed",
+        &|demo| std::fs::remove_file(demo.dir.join("app/tests/data/settings.local")).unwrap(),
+        &[],
+    ),
+    (
+        "ignored file a test checks for",
+        &|demo| demo.write("app/tests/data/override.local", "\n"),
+        &[],
+    ),
+    ("new file in an ignored directory", &|demo| demo.write("app/tests/cache/two", "2\n"), &[]),
+    (
+        "ignored directory, removed",
+        &|demo| std::fs::remove_dir_all(demo.dir.join("app/tests/cache")).unwrap(),
+        &[],
+    ),
+    // Files in a submodule: edited, at another commit, not checked out.
+    ("file in a submodule", &|demo| demo.write("chips/rp.svd", "<device>2</device>\n"), &[]),
+    (
+        "submodule at another commit",
+        &|demo| {
+            demo.write("chips/rp.svd", "<device>3</device>\n");
+            demo.git(&["-C", "chips", "commit", "--quiet", "--all", "--message", "three"]);
+        },
+        &[],
+    ),
+    (
+        "submodule at another commit, staged",
+        &|demo| {
+            demo.write("chips/rp.svd", "<device>4</device>\n");
+            demo.git(&["-C", "chips", "commit", "--quiet", "--all", "--message", "four"]);
+            demo.git(&["add", "chips"]);
+        },
+        &[],
+    ),
+    (
+        "submodule that is not checked out",
+        &|demo| demo.git(&["submodule", "--quiet", "deinit", "--force", "chips"]),
+        &[],
+    ),
+    // A feature of one package that another one turns on.
+    (
+        "feature turned on by another package",
+        &|demo| demo.replace("app/Cargo.toml", "[\"strict\"]", "[\"strict\", \"loud\"]"),
+        &[],
+    ),
+];
+
+type Change = (&'static str, &'static dyn Fn(&Demo));
+
+/// Changes that break no test and rerun nothing.
+const HARMLESS: &[Change] = &[
+    ("notes", &|demo| demo.write("core/NOTES.md", "More.\n")),
+    ("new file", &|demo| demo.write("docs/guide.md", "Guide.\n")),
+    ("ignored file that nothing uses", &|demo| demo.write("notes.local", "More.\n")),
+    ("new ignored file", &|demo| demo.write("app/other.local", "\n")),
+    ("file in a submodule that nothing uses", &|demo| demo.write("chips/unused.svd", "<other/>\n")),
+    ("submodule at another commit, without a change to what is used", &|demo| {
+        demo.write("chips/unused.svd", "<other/>\n");
+        demo.git(&["-C", "chips", "commit", "--quiet", "--all", "--message", "unused"]);
+        demo.git(&["commit", "--quiet", "--all", "--message", "bump"]);
+    }),
+    ("commit without a change", &|demo| {
+        demo.git(&["commit", "--quiet", "--allow-empty", "--message", "empty"]);
+    }),
 ];
 
 #[test]
@@ -314,10 +456,45 @@ fn no_bug_escapes_the_selection() {
     // The check means little if every bug reruns everything.
     assert!(skipping >= BUGS.len() / 2, "only {skipping} of {} bugs skipped a target", BUGS.len());
 
-    // And a change that breaks nothing runs nothing.
-    let (selected, all) =
-        demo.mutate("harmless", &|demo| demo.write("core/NOTES.md", "More.\n"), &[]);
-    assert!(selected.failed.is_empty() && all.failed.is_empty());
+    // A change that breaks nothing runs nothing.
+    for (name, change) in HARMLESS {
+        let (selected, all) = demo.mutate(name, change, &[]);
+        assert!(
+            selected.failed.is_empty() && all.failed.is_empty(),
+            "{name}: failed {:?} and {:?}",
+            selected.failed,
+            all.failed
+        );
+        assert_eq!(selected.tested, Some(0), "{name}: {}", selected.summary);
+    }
+
+    // A feature that only another package turns on is there with `-p`.
+    demo.reset();
+    demo.replace("core/src/lib.rs", "LIMIT: i32 = 10", "LIMIT: i32 = 11");
+    let (selected, all) = demo.compare("package", &["-p", "core"], &[]);
+    let expected: BTreeSet<String> = ["core tests::limit", "core tests::strict_limit"]
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+    assert_eq!(selected.failed, expected);
+    assert_eq!(all.failed, expected);
+
+    // Another checkout of the same commit shares the results, but not
+    // the files beside the tree: nothing of them is there.
+    demo.reset();
+    demo.git(&["worktree", "add", "--quiet", "../other", "demo"]);
+    let other = Demo { dir: demo.dir.with_file_name("other"), baseline: demo.baseline.clone() };
+    let (selected, all) = other.compare("other", &[], &[]);
+    let expected: BTreeSet<String> = [
+        "app::files counts_what_is_in_an_ignored_directory",
+        "app::files reads_a_file_of_a_submodule",
+        "app::files reads_a_file_that_git_ignores",
+    ]
+    .iter()
+    .map(|name| name.to_string())
+    .collect();
+    assert_eq!(selected.failed, expected);
+    assert_eq!(all.failed, expected);
     assert!(selected.skipped);
     let _ = std::fs::remove_dir_all(demo.dir.parent().unwrap());
 }

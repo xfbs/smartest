@@ -154,12 +154,17 @@ impl Plan {
         let context = context::current(&manifest, profile, &config.env)?;
         let repo_root = tree::root(&repo)?.canonicalize()?;
         let workspace = Workspace::from_metadata(metadata, &repo_root)?;
+        let roots = Roots { workspace: root.canonicalize()?, repo: repo_root };
+        // Before the first build the directory is not there, so its path
+        // is put together from that of the workspace, which is.
         let build = metadata["target_directory"]
             .as_str()
-            .and_then(|dir| Path::new(dir).canonicalize().ok())
-            .and_then(|dir| Some(dir.strip_prefix(&repo_root).ok()?.to_str()?.to_string()))
+            .map(|dir| match Path::new(dir).strip_prefix(root) {
+                Ok(below) => roots.workspace.join(below),
+                Err(_) => Path::new(dir).canonicalize().unwrap_or_else(|_| dir.into()),
+            })
+            .and_then(|dir| Some(dir.strip_prefix(&roots.repo).ok()?.to_str()?.to_string()))
             .filter(|dir| !dir.is_empty());
-        let roots = Roots { workspace: root.canonicalize()?, repo: repo_root };
 
         let members = workspace.members();
         if let Some(unknown) = selection.iter().find(|name| !members.contains(*name)) {
