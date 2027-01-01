@@ -38,7 +38,10 @@ The claim rests on these. Where one does not hold, a skip can be wrong.
 - **The inputs are known.** What a test does follows from its binary, from the
   files it uses while it runs, and from its environment variables. The binary
   follows from its sources, the toolchain, the profile, the packages it is
-  built with and the variables read when compiling.
+  built with, their features and the variables read when compiling.
+- **The binary is that of a full run.** A target is built with the same
+  features whether one package is tested or all, see
+  [running.md](running.md).
 - **File use can be seen.** Tests and the programs they start reach files
   through libc, see [tracing.md](tracing.md). A target where that is not so is
   treated with more care, see rules 6 and 7 below.
@@ -145,8 +148,10 @@ those of the current build.
   whole directory of its package. `build.rs` is an input also when it is not
   there, as cargo picks it up when it appears.
 - `read`: the files its tests used at run time, see [tracing.md](tracing.md).
-- `lock`: a hash over the packages from outside the repository that its package
-  is built with, as cargo resolved them: name, version, source and features.
+- `lock`: a hash over the packages that its package is built with, as cargo
+  resolved them for the whole workspace. For a package from outside the
+  repository: name, version, source and features. For one in the repository,
+  the target's own included: name and features.
 
 The files come from the dep-info that rustc writes for each crate it compiles:
 sources, and what `include_str!` and its kin pull in.
@@ -180,7 +185,9 @@ working tree. A target with a baseline is tested if:
 3. A variable among its inputs has another value now.
 4. Its `lock` input differs from what cargo resolves now. So a change to
    `Cargo.lock` reruns the targets of the packages whose dependencies it
-   changes, and nothing else. A target without a `lock` input, as cargo gave no
+   changes, and nothing else. A feature that is turned on or off anywhere in
+   the workspace reruns the targets that are built with the package it
+   belongs to. A target without a `lock` input, as cargo gave no
    resolution, is rerun by any change to `Cargo.lock`.
 5. A changed file stands for everything: the workspace's `Cargo.toml`,
    `smartest.toml` or `.config/smartest.toml`, and `rust-toolchain`,
@@ -255,7 +262,7 @@ full run on a state that nobody came back to in 90 days.
 Such runs remember failures, and passes if they are complete.
 
 `-p` narrows the run down to some packages. Their targets are skipped like any
-other.
+other, and a result from a run with `-p` counts in a run without.
 
 ## Limits
 

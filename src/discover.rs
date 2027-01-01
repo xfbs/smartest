@@ -184,6 +184,9 @@ pub struct Build {
     /// Everything that went into the binaries, to find their inputs.
     pub artifacts: Vec<Artifact>,
     pub scripts: Vec<ScriptRun>,
+    /// The features each package was built with: the id of the package
+    /// and a sorted list, once for each way it was built.
+    pub features: BTreeSet<(String, String)>,
 }
 
 /// The kind of a cargo target, from the list cargo gives for it.
@@ -251,8 +254,18 @@ pub fn build(opts: &CargoOpts) -> Result<Build> {
     };
     let mut artifacts = Vec::new();
     let mut scripts = Vec::new();
+    let mut features = BTreeSet::new();
     for message in &messages {
         if message["reason"] == "compiler-artifact" {
+            let mut list: Vec<&str> = message["features"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            list.sort();
+            let id = message["package_id"].as_str().unwrap_or_default();
+            features.insert((id.to_string(), list.join(",")));
             let files = message["filenames"].as_array().into_iter().flatten();
             artifacts.push(Artifact {
                 package: package_name(message),
@@ -338,7 +351,7 @@ pub fn build(opts: &CargoOpts) -> Result<Build> {
         });
     }
     binaries.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(Build { binaries, root: workspace.root, artifacts, scripts })
+    Ok(Build { binaries, root: workspace.root, artifacts, scripts, features })
 }
 
 /// A UUID that is the same for every test of this invocation.

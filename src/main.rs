@@ -4,6 +4,7 @@ mod config;
 mod context;
 mod db;
 mod discover;
+mod features;
 mod impact;
 mod inputs;
 mod sched;
@@ -430,12 +431,56 @@ fn run(args: &RunArgs) -> Result<u8> {
             }
         }
     }
+    // Cargo picks the features of a package for the packages it builds.
+    // A build of some packages only tests what a build of all would test
+    // if it gives every package the same features. Where it does not,
+    // more packages are built until it does.
+    let mut wanted = None;
+    if !packages.is_empty() {
+        let all = features::resolve(manifest, &BTreeSet::new());
+        let widened = all.as_ref().map_err(|error| anyhow::anyhow!("{error:#}")).and_then(|all| {
+            let selected: BTreeSet<String> = packages.iter().cloned().collect();
+            let resolve = |packages: &BTreeSet<String>| features::resolve(manifest, packages);
+            features::widen(all, &selected, &features::reach(&metadata), resolve)
+        });
+        match widened {
+            Ok(widened) => {
+                if args.verbose && widened.len() != packages.len() {
+                    let also: Vec<&str> = widened
+                        .iter()
+                        .filter(|package| !packages.contains(package))
+                        .map(String::as_str)
+                        .collect();
+                    let also = if widened.is_empty() {
+                        "the whole workspace".into()
+                    } else {
+                        also.join(", ")
+                    };
+                    eprintln!("Also building {also}, for the features of the whole workspace");
+                }
+                packages = widened.into_iter().collect();
+                wanted = all.ok();
+            }
+            // No telling: build everything.
+            Err(_) => packages.clear(),
+        }
+    }
     let opts = CargoOpts {
         manifest_path: args.manifest_path.as_ref(),
         packages: &packages,
         release: args.release,
     };
     let build = discover::build(&opts)?;
+    // What cargo says it built has the last word.
+    let off =
+        wanted.map_or(Vec::new(), |wanted| features::off(&metadata, &wanted, &build.features));
+    if !off.is_empty() {
+        eprintln!(
+            "Not remembering what passes: {} built with other features than in the whole workspace",
+            off.join(", ")
+        );
+        plan = None;
+    }
     let binaries = &build.binaries;
     let project = context::project(&build.root);
     // Tests only get the variables that are known not to matter, or to
@@ -445,6 +490,10 @@ fn run(args: &RunArgs) -> Result<u8> {
         eprintln!("Not handed to tests: {}", removed.join(", "));
     }
     let (mut tests, unlisted) = discover::list(binaries, &env);
+    // More may have been built than was asked for.
+    if !args.packages.is_empty() {
+        tests.retain(|test| args.packages.contains(&binaries[test.binary].package));
+    }
     if let Some(plan) = plan.as_ref().filter(|_| skipping) {
         tests.retain(|test| plan.run.contains_key(&binaries[test.binary].id));
     }

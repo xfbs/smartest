@@ -12,9 +12,11 @@ const GLOBAL: [&str; 5] =
     ["Cargo.lock", "rust-toolchain", "rust-toolchain.toml", ".cargo/config", ".cargo/config.toml"];
 
 /// For each package in the repository, by its id, a hash over what cargo
-/// resolved its dependencies from outside the repository to: the name,
-/// version, source and features of every package it is built with. This
-/// is the part of `Cargo.lock` that matters to the package.
+/// resolved its dependencies to: the name, version, source and features
+/// of every package from outside the repository that it is built with,
+/// and the name and features of those in the repository, itself
+/// included. This is the part of `Cargo.lock` that matters to the
+/// package, and the features that the workspace turns on.
 fn resolutions(metadata: &Value) -> BTreeMap<String, String> {
     fn list(value: &Value) -> &[Value] {
         value.as_array().map_or(&[][..], Vec::as_slice)
@@ -23,6 +25,10 @@ fn resolutions(metadata: &Value) -> BTreeMap<String, String> {
         .iter()
         .filter(|package| package["source"].is_null())
         .filter_map(|package| package["id"].as_str())
+        .collect();
+    let names: BTreeMap<&str, &str> = list(&metadata["packages"])
+        .iter()
+        .filter_map(|package| Some((package["id"].as_str()?, package["name"].as_str()?)))
         .collect();
     let nodes: BTreeMap<&str, &Value> = list(&metadata["resolve"]["nodes"])
         .iter()
@@ -45,8 +51,11 @@ fn resolutions(metadata: &Value) -> BTreeMap<String, String> {
             }
         }
         let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
-        for id in reached.iter().filter(|id| !local.contains(*id)) {
-            hasher.update(id.as_bytes());
+        for id in &reached {
+            // The id of a package in the repository has its path, which
+            // is another one in each checkout.
+            let name = if local.contains(id) { names.get(id).copied() } else { Some(*id) };
+            hasher.update(name.unwrap_or_default().as_bytes());
             for feature in list(&nodes[id]["features"]) {
                 hasher.update(b" ");
                 hasher.update(feature.as_str().unwrap_or_default().as_bytes());
@@ -493,6 +502,30 @@ mod tests {
                 { "id": rand, "features": [], "deps": [] },
             ] },
         }))
+    }
+
+    #[test]
+    fn resolutions_cover_the_features_of_packages_in_the_repository() {
+        // `app` uses `core`. The ids have the path of the checkout.
+        let resolved = |checkout: &str, features: &[&str]| {
+            let (app, core) =
+                (format!("path+file://{checkout}/app"), format!("path+file://{checkout}/core"));
+            let hashes = resolutions(&json!({
+                "packages": [
+                    { "id": app, "name": "app", "source": null },
+                    { "id": core, "name": "core", "source": null },
+                ],
+                "resolve": { "nodes": [
+                    { "id": app, "features": [], "deps": [{ "pkg": core, "dep_kinds": [{ "kind": null }] }] },
+                    { "id": core, "features": features, "deps": [] },
+                ] },
+            }));
+            (hashes[&app].clone(), hashes[&core].clone())
+        };
+        let base = resolved("/one", &[]);
+        assert_eq!(base, resolved("/two", &[]));
+        let extra = resolved("/one", &["extra"]);
+        assert!(extra.0 != base.0 && extra.1 != base.1);
     }
 
     #[test]

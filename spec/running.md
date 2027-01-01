@@ -15,7 +15,8 @@ project.
 1. smartest decides which targets to test, see [selection.md](selection.md).
 2. It runs `cargo test --no-run` for the packages of those targets, or for the
    whole workspace if all are tested. cargo builds by package, so targets that
-   are not tested may be built too.
+   are not tested may be built too. More packages are built where it takes
+   that to get the features of the whole workspace, see below.
 3. It lists the tests of each test binary with `--list --format terse`, and
    again with `--ignored` to learn which are ignored.
 4. A target with `harness = false` in its manifest whose binary lists no
@@ -26,11 +27,39 @@ project.
 
 Doctests are not run.
 
+## Features
+
+Every package is built with the features it has in a build of the whole
+workspace, also when only some packages are tested. The tests of a target
+are then the same in every run.
+
+Cargo picks the features of a package for the set of packages it is asked to
+build. If `app` turns on `core/extra`, a build of the workspace has `core`
+with `extra`, and a build of `core` alone has it without. So before a build
+of some packages:
+
+1. smartest asks `cargo tree` for the features of every package in a build of
+   the whole workspace, and in a build of the packages to test.
+2. If a package has other features in the smaller build, the members of the
+   workspace that build this package are added to the build. Their tests do
+   not run.
+3. This is repeated until the features agree. If nothing helps, the whole
+   workspace is built.
+
+After the build, the features that cargo reports for what it built are
+compared with those of the whole workspace once more. If they differ, the run
+goes on, but it skips nothing and remembers nothing.
+
+`-p` is no exception: it picks the tests to run, not the features to build
+with. That differs from `cargo test -p`.
+
+smartest has no options for features. Those of the manifests count.
+
 ## Which tests run
 
 - A filter keeps the tests whose name contains it. With several filters, one
   has to match. The name is `<target> <path>`.
-- `-p` narrows the run to some packages of the workspace.
+- `-p` narrows the run to the tests of some packages of the workspace.
 - Tests marked `#[ignore]` do not run. `--ignored` runs only those,
   `--include-ignored` runs them as well.
 - `--release` builds and tests the release profile.
